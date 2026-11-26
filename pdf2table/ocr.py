@@ -42,7 +42,12 @@ def set_tessdata_dir(path: str | None) -> None:
 
 
 def _base_config() -> str:
-    return f'--tessdata-dir "{TESSDATA_DIR}"' if TESSDATA_DIR else ""
+    # Model klasörü --tessdata-dir yerine TESSDATA_PREFIX ile verilir: pytesseract Windows'ta config'i
+    # shlex.split(posix=False) ile böler ve tırnakları yola katar ("...\tessdata"/tur.traineddata hatası);
+    # tırnaksız verilirse de boşluk içeren yollar bozulur. Ortam değişkeni alt süreçlere de geçer.
+    if TESSDATA_DIR:
+        os.environ["TESSDATA_PREFIX"] = TESSDATA_DIR
+    return ""
 
 
 def ocr_words(img: np.ndarray, lang: str = "tur+eng", psm: int = 6, extra: str = "",

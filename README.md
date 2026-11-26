@@ -74,6 +74,61 @@ Seviyeler: **yüksek ≥ 90**, **orta 70-90**, **düşük < 70**.
 
 ## Kurulum
 
+Gerekenler: Python 3.10+ ve Tesseract 5.
+
+### Windows (PowerShell)
+
+**1. Tesseract** (UB Mannheim derlemesi):
+
+```powershell
+winget install -e --id UB-Mannheim.TesseractOCR
+```
+
+winget yerine [kurulum programını](https://github.com/UB-Mannheim/tesseract/wiki) da kullanabilirsiniz. Elle kurarken
+*Additional language data* altından **Turkish**'i seçin. 3. adımı uygulayacaksanız bu seçim gerekmez.
+
+pdf2table Tesseract'ı `PATH` üzerinden bulur. Yeni bir terminalde `tesseract --version` komutu çalışmıyorsa
+kurulum klasörünü kullanıcı `PATH`'ine ekleyin:
+
+```powershell
+$tess = "C:\Program Files\Tesseract-OCR"
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($userPath -notlike "*$tess*") { [Environment]::SetEnvironmentVariable("Path", "$userPath;$tess", "User") }
+```
+
+Ardından **yeni bir terminal açın** ve `tesseract --version` ile doğrulayın. VS Code terminali kullanıyorsanız
+VS Code'u tamamen kapatıp yeniden açın.
+
+**2. Python ortamı** (proje klasöründe; Python yoksa: `winget install -e --id Python.Python.3.12`):
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt      # veya: pip install -e .   (testler için: pip install -e ".[dev]")
+```
+
+`Activate.ps1` *"running scripts is disabled on this system"* hatası verirse şu komutu bir kez çalıştırın:
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+
+**3. Önerilir: daha isabetli `tessdata_best` modelleri.** Türkçe, İngilizce ve OSD modelleri `models\tessdata`
+klasörüne iner ve pdf2table bu klasörü otomatik kullanır. Bu durumda Tesseract'ın kendi Türkçe paketine gerek kalmaz.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\download_models.ps1
+```
+
+Git Bash kullanıyorsanız `./scripts/download_models.sh` de çalışır.
+
+**4. Deneme:**
+
+```powershell
+python -m pdf2table samples\ornek_denetim_raporu_taranmis.pdf -o cikti
+```
+
+`Tesseract dil paketi eksik: ['tur']` hatası alırsanız 3. adımı uygulayın.
+
+### Linux / macOS
+
 ```bash
 # Sistem: Tesseract + Türkçe dil paketi
 sudo apt-get install tesseract-ocr tesseract-ocr-tur      # macOS: brew install tesseract tesseract-lang
@@ -89,6 +144,7 @@ pip install -r requirements.txt          # veya: pip install -e .
 ```bash
 python -m pdf2table rapor.pdf -o cikti/ --workers 4 --debug
 python -m pdf2table *.pdf -o cikti/                 # her PDF için alt klasör
+python -m pdf2table (Get-ChildItem *.pdf).FullName -o cikti   # Windows PowerShell: *.pdf kabukta açılmaz
 python -m pdf2table rapor.pdf --pages 5-20          # yalnız belirli sayfalar
 python -m pdf2table rapor.pdf --engine auto         # dijital PDF'te metin katmanını kullan (çok hızlı, %100 doğru)
 ```
@@ -108,9 +164,11 @@ Python'dan:
 
 ```python
 from pdf2table import extract_tables, ExtractOptions
-tables = extract_tables("rapor.pdf", "cikti", ExtractOptions(workers=4))
-for t in tables:
-    print(t.page, t.kind, t.bbox_pt, t.grid()[:3])
+
+if __name__ == "__main__":   # workers > 1 alt süreçleri "spawn" ile başlatır; bu koruma şart
+    tables = extract_tables("rapor.pdf", "cikti", ExtractOptions(workers=4))
+    for t in tables:
+        print(t.page, t.kind, t.bbox_pt, t.grid()[:3])
 ```
 
 ### Çıktılar
@@ -140,6 +198,10 @@ python -m pdf2table samples/ornek_denetim_raporu_taranmis.pdf -o cikti
 python tests/evaluate.py cikti/ornek_denetim_raporu_taranmis_tablolar.json samples/ornek_denetim_raporu_gt.json
 pytest -q
 ```
+
+Testler için geliştirme bağımlılıkları gerekir: `pip install -e ".[dev]"`. Windows'ta `make_samples.py` adımını
+atlayın, çünkü betik DejaVu fontlarını Linux yolundan (`/usr/share/fonts/...`) okur. Örnek PDF'ler `samples/`
+klasöründe zaten hazır.
 
 | Girdi | Tablo tespiti | Hücre doğruluğu |
 |---|---|---|
