@@ -197,6 +197,21 @@ def detect_tables(words: list[Word], masks: LineMasks, page_shape: tuple[int, in
     inner = {i for i, b in enumerate(bordered)
              if any(_iou_min(b.bbox, d.bbox) >= 0.9 and area(d.bbox) >= 3 * area(b.bbox) for d in borderless)}
     bordered = [b for i, b in enumerate(bordered) if i not in inner]
+    # Çizgilerle çerçevelenmiş, sayı içermeyen başlık bloğu hemen altındaki çizgisiz tablonun başlığıdır
+    # (ör. özkaynak değişim tablosunun çok satırlı sütun başlıkları): ikisi tek tablo olur.
+    hmed = median_height(words) if words else 20.0
+    keep = []
+    for b in bordered:
+        nums = sum(1 for w in words if _inside(w, [b.bbox]) and looks_numeric(w.text) and
+                   any(ch.isdigit() for ch in w.text) and not re.fullmatch(r"\d{4}", w.text.strip()))  # yıl başlıkları sayılmaz
+        below = [d for d in borderless if 0 <= d.bbox[1] - b.bbox[3] <= 4 * hmed
+                 and min(b.bbox[2], d.bbox[2]) - max(b.bbox[0], d.bbox[0]) >= 0.7 * (b.bbox[2] - b.bbox[0])]
+        if nums == 0 and below:
+            d = below[0]
+            d.bbox = (min(b.bbox[0], d.bbox[0]), b.bbox[1], max(b.bbox[2], d.bbox[2]), d.bbox[3])
+        else:
+            keep.append(b)
+    bordered = keep
     out = list(bordered)
     for d in borderless:
         if all(_iou_min(d.bbox, b.bbox) < 0.3 for b in bordered):

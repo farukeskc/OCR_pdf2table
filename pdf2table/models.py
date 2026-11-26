@@ -13,6 +13,7 @@ class Word:
     x1: float
     y1: float
     conf: float = 100.0
+    bold: bool | None = None  # metin katmanında fonttan bilinir; OCR'da bilinmez (None)
 
     @property
     def cx(self) -> float:
@@ -27,7 +28,7 @@ class Word:
         return self.y1 - self.y0
 
     def shifted(self, dx: float, dy: float) -> "Word":
-        return Word(self.text, self.x0 + dx, self.y0 + dy, self.x1 + dx, self.y1 + dy, self.conf)
+        return Word(self.text, self.x0 + dx, self.y0 + dy, self.x1 + dx, self.y1 + dy, self.conf, self.bold)
 
 
 @dataclass
@@ -79,16 +80,19 @@ class Cell:
     alt_conf: float | None = None
     score: float | None = None  # bileşik güven skoru (0-100)
     flags: list[str] = field(default_factory=list)  # skoru düşüren / yükselten nedenler
+    bold: bool | None = None  # tüm kelimeler kalın mı (metin katmanı); karışık ya da bilinmiyorsa None
 
     @staticmethod
     def from_words(row: int, col: int, words: list["Word"], text: str | None = None) -> "Cell":
         if not words:
             return Cell(row, col, text or "")
+        weights = {w.bold for w in words}
         return Cell(row, col, text if text is not None else " ".join(w.text for w in words),
                     conf=float(sum(w.conf for w in words) / len(words)),
                     min_conf=float(min(w.conf for w in words)),
                     bbox=(int(min(w.x0 for w in words)), int(min(w.y0 for w in words)),
-                          int(max(w.x1 for w in words)), int(max(w.y1 for w in words))))
+                          int(max(w.x1 for w in words)), int(max(w.y1 for w in words))),
+                    bold=weights.pop() if len(weights) == 1 else None)
 
 
 @dataclass

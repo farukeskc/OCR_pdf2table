@@ -4,6 +4,6 @@ __pycache__/
 build/
 dist/
 cikti/
-models/
 .venv/
 denizbank*/
+vestel*/

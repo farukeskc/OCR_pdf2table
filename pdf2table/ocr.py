@@ -5,6 +5,7 @@ import os
 import shutil
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytesseract
 
@@ -54,6 +55,12 @@ def ocr_words(img: np.ndarray, lang: str = "tur+eng", psm: int = 6, extra: str =
               min_conf: float = 0.0) -> list[Word]:
     """Görüntüdeki kelimeleri piksel koordinatlarıyla döndürür."""
     config = f"{_base_config()} --oem 1 --psm {psm} -c preserve_interword_spaces=1 {extra}".strip()
+    # Tesseract 32767 pikselden büyük kenarları reddeder ('Image too large'): görüntü küçültülür,
+    # koordinatlar asıl ölçeğe geri çevrilir (ör. çok yüksek DPI ya da alışılmadık sayfa boyu)
+    k = 1.0
+    if max(img.shape[:2]) > TESS_MAX_SIDE:
+        k = TESS_MAX_SIDE / max(img.shape[:2])
+        img = cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
     d = pytesseract.image_to_data(img, lang=lang, config=config, output_type=pytesseract.Output.DICT)
     words: list[Word] = []
     for i, txt in enumerate(d["text"]):
@@ -62,8 +69,13 @@ def ocr_words(img: np.ndarray, lang: str = "tur+eng", psm: int = 6, extra: str =
         if not txt or conf < min_conf:
             continue
         x, y, w, h = d["left"][i], d["top"][i], d["width"][i], d["height"][i]
+        if k != 1.0:
+            x, y, w, h = (round(v / k) for v in (x, y, w, h))
         words.append(Word(txt, x, y, x + w, y + h, conf))
     return words
+
+
+TESS_MAX_SIDE = 32000  # Tesseract'ın kabul ettiği en büyük kenar 32767 piksel
 
 
 def ocr_line(img: np.ndarray, lang: str = "tur+eng", whitelist: str | None = None) -> tuple[str, float]:

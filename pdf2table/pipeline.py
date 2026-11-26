@@ -19,7 +19,7 @@ from .models import Table, Word
 from .numbers import looks_numeric, needs_refine
 from .ocr import check_tesseract, ocr_line, ocr_words, set_tessdata_dir
 from .structure import build_bordered, build_borderless
-from .textlayer import text_layer_words
+from .textlayer import BROKEN, text_layer_words
 
 log = logging.getLogger("pdf2table")
 
@@ -87,6 +87,55 @@ def _ocr_cell(img: np.ndarray, box, opts: ExtractOptions) -> tuple[str, float]:
     return ocr_line(crop, lang=opts.lang)
 
 
+HIDDEN_INK = 0.04  # görünen metinde en düşük ölçülen ~0,10 (tek '-' dahil); beyaz kutuyla örtülü metin ≤ 0,02
+
+
+def drop_hidden_words(clean: np.ndarray, words: list[Word], page_no: int = 0) -> list[Word]:
+    """Metin katmanında olup sayfada görünmeyen kelimeleri atar (ör. beyaz kutuyla örtülmüş eski bir toplam
+    satırı). Kelime kutusunun orta bandında, zeminden belirgin biçimde ayrılan piksel oranı ölçülür; çizgiler
+    önceden silinmiş görüntü kullanılır, böylece kutunun altından geçen tablo çizgisi mürekkep sayılmaz."""
+    H, W = clean.shape[:2]
+    out, hidden = [], []
+    for w in words:
+        y0, y1 = int(w.y0 + 0.25 * w.h), int(np.ceil(w.y1 - 0.25 * w.h))
+        reg = clean[max(0, y0):min(H, y1), max(0, int(w.x0)):min(W, int(np.ceil(w.x1)))]
+        if reg.size and float((np.abs(reg.astype(np.int16) - int(np.median(reg))) > 60).mean()) < HIDDEN_INK:
+            hidden.append(w.text)
+        else:
+            out.append(w)
+    if hidden:
+        log.info("Sayfa %d: görünmeyen %d metin parçası atlandı: %s", page_no, len(hidden), ", ".join(hidden[:6]))
+    return out
+
+
+def repair_broken_words(gray: np.ndarray, words: list[Word], lang: str) -> list[Word]:
+    """Metin katmanında Unicode eşlemesi eksik fontla yazılmış kelimeleri ('�������') kendi kutularından
+    OCR ile okur. Koyu zemin üzerindeki açık renkli yazı (ör. kırmızı tablo başlığı) önce ters çevrilir."""
+    H, W = gray.shape[:2]
+    out = []
+    for w in words:
+        if BROKEN not in w.text:
+            out.append(w)
+            continue
+        p = int(0.25 * w.h) + 2
+        crop = gray[max(0, int(w.y0) - p):min(H, int(w.y1) + p), max(0, int(w.x0) - p):min(W, int(w.x1) + p)]
+        txt, conf = "", 0.0
+        if crop.size:
+            if np.median(crop) < 128:
+                crop = 255 - crop
+            crop = cv2.copyMakeBorder(crop, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=int(np.median(crop)))
+            try:
+                txt, conf = ocr_line(crop, lang=lang)
+            except Exception as e:  # onarım isteğe bağlı: sayfayı düşürmesin
+                log.debug("bozuk kelime okunamadı: %s", e)
+        if txt.strip():
+            log.debug("bozuk glif OCR ile okundu: %r -> %r (%.0f)", w.text, txt, conf)
+            out.append(Word(txt.strip(), w.x0, w.y0, w.x1, w.y1, min(conf, 89.0)))
+        else:
+            out.append(w)
+    return out
+
+
 def process_page(pdf_path: str, page_no: int, opts: ExtractOptions) -> PageResult:
     if opts.tessdata_dir:
         set_tessdata_dir(opts.tessdata_dir)
@@ -112,6 +161,10 @@ def process_page(pdf_path: str, page_no: int, opts: ExtractOptions) -> PageResul
     masks = imaging.ruling_lines(gray)
     if engine == "ocr":
         words = ocr_words(imaging.remove_lines(gray, masks), lang=opts.lang, psm=3)
+    else:
+        words = drop_hidden_words(imaging.remove_lines(gray, masks), words, page_no)
+        if opts.engine == "auto":  # Tesseract kurulu (auto'da denetlenir): bozuk glifli kelimeleri görüntüden oku
+            words = repair_broken_words(gray, words, opts.lang)
     words = clean_words(words or [])
 
     dets = detect_tables(words, masks, gray.shape, min_rows=opts.min_rows)
@@ -152,7 +205,7 @@ def process_page(pdf_path: str, page_no: int, opts: ExtractOptions) -> PageResul
         t = Table(page=page_no, index=len(res.tables) + 1, kind=det.kind, bbox=(cx0, cy0, cx1, cy1),
                   bbox_pt=tuple(round(v / scale, 2) for v in (cx0, cy0, cx1, cy1)),
                   n_rows=nr, n_cols=nc, cells=cells, mean_conf=round(float(np.mean(cf)), 1) if cf else None)
-        score_table(t, spellcheck=opts.spellcheck and engine == "ocr")
+        score_table(t, spellcheck=opts.spellcheck and engine == "ocr", rounding=1.0 if engine == "text" else 0.0)
         for c in cells:  # hücre kutularını sayfa koordinatına taşı
             if c.bbox is not None:
                 c.bbox = (c.bbox[0] + cx0, c.bbox[1] + cy0, c.bbox[2] + cx0, c.bbox[3] + cy0)

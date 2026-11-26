@@ -14,6 +14,7 @@ Seviyeler: yüksek >= 90, orta 70-90, düşük < 70
 from __future__ import annotations
 
 import difflib
+import logging
 import re
 
 import cv2
@@ -24,6 +25,8 @@ from .layout import group_lines
 from .numbers import clean_cell_text, clean_numeric_text, is_dash, looks_numeric, parse_number, regroup_thousands
 from .ocr import ocr_words
 from .spelling import check_label, fold
+
+log = logging.getLogger(__name__)
 
 HIGH, MEDIUM = 90.0, 70.0
 _TOTAL_RE = re.compile(r"\b(toplam|toplamı|total)\b", re.IGNORECASE)
@@ -68,19 +71,41 @@ def second_reading(img: np.ndarray, cells: list[Cell], lang: str, scale: float =
     if not valid:
         return
     gap = int(max(cr.shape[0] for cr in valid) * 0.8) + 10
-    width = max(cr.shape[1] for cr in valid) + 40
-    height = sum(cr.shape[0] + gap for cr in valid) + gap
+    # Tesseract en fazla 32767 piksel yüksekliğinde görüntü kabul eder; yüzlerce hücreli tablolarda alt alta
+    # dizilen kırpıntılar bunu aşar ('Image too large'). Hücreler bu yüzden parçalar halinde okunur.
+    batch: list[tuple[Cell, np.ndarray]] = []
+    height = gap
+    for c, cr in zip(todo, crops):
+        if cr is None or cr.shape[0] + 2 * gap > MAX_CANVAS_H:
+            continue  # tek başına sığmayan dev hücre: ikinci okuması yapılmaz
+        if batch and height + cr.shape[0] + gap > MAX_CANVAS_H:
+            _read_batch(batch, gap, bg, lang)
+            batch, height = [], gap
+        batch.append((c, cr))
+        height += cr.shape[0] + gap
+    if batch:
+        _read_batch(batch, gap, bg, lang)
+
+
+MAX_CANVAS_H = 16000  # Tesseract sınırı 32767; daha küçük parçalar bellek ve süre açısından da daha rahat
+
+
+def _read_batch(batch: list[tuple[Cell, np.ndarray]], gap: int, bg: int, lang: str) -> None:
+    width = max(cr.shape[1] for _, cr in batch) + 40
+    height = sum(cr.shape[0] + gap for _, cr in batch) + gap
     canvas = np.full((height, width), bg, dtype=np.uint8)
     slots = []  # (y0, y1, cell)
     y = gap
-    for c, cr in zip(todo, crops):
-        if cr is None:
-            continue
+    for c, cr in batch:
         h, w = cr.shape[:2]
         canvas[y:y + h, 20:20 + w] = cr
         slots.append((y, y + h, c))
         y += h + gap
-    words = ocr_words(canvas, lang=lang, psm=6)
+    try:
+        words = ocr_words(canvas, lang=lang, psm=6)
+    except Exception as e:  # ikinci okuma isteğe bağlı bir doğrulamadır: sayfayı düşürmesin
+        log.warning("İkinci okuma yapılamadı (%d hücre): %s", len(slots), e)
+        return
     for y0, y1, c in slots:
         ws = [w for w in words if y0 <= w.cy < y1]
         c.alt_text = clean_cell_text(" ".join(ln.text for ln in group_lines(ws, overlap=0.3)))
@@ -224,14 +249,22 @@ def _val(c: Cell | None, use_alt: bool = False):
     return parse_number(t)
 
 
+_ROUNDING = {"units": 0.0}  # score_table(rounding=...) ile ayarlanır
+
+
 def _close(a, b) -> bool:
-    return a is not None and b is not None and abs(a - b) <= max(0.011, 1e-9 * abs(b))
+    """Eşitlik; metin katmanında (karakterler kesin) kaynağın kendi yuvarlama farkı (±1 birim) kabul edilir.
+    OCR'da tolerans yoktur: son hanedeki bir okuma hatası da ±1..9 fark üretir."""
+    return a is not None and b is not None and abs(a - b) <= max(0.011, 1e-9 * abs(b), _ROUNDING["units"])
 
 
 _CODE_RE = re.compile(r"^(?:[IVXLC]+|\d{1,3})(?:\.\d{1,3})*\.?$")
 _ROMAN = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
-# etiketteki toplam formülü: 'A. BİLANÇO DIŞI YÜKÜMLÜLÜKLER (I+II+III)', 'TOPLAMI (A+B)'
-_FORMULA_RE = re.compile(r"\(((?:[IVXLC]+|[A-Z])(?:\s*[+\-]\s*(?:[IVXLC]+|[A-Z]))+)\)")
+# etiketteki toplam formülü: 'A. BİLANÇO DIŞI YÜKÜMLÜLÜKLER (I+II+III)', 'TOPLAMI (A+B)',
+# '9. Toplam Varlıklar (4+8)', '(=1+2a+3+5+6a+7-10-11-12a-14-15-16a)'
+_TERM = r"(?:\d{1,3}[a-z]?|[IVXLC]+|[A-Z])"
+_FORMULA_RE = re.compile(rf"\(=?\s*({_TERM}(?:\s*[+\-]\s*{_TERM})+)\)")
+_TERM_RE = re.compile(r"([+\-]?)\s*(\d{1,3}[a-z]?|[IVXLC]+|[A-Z])(?![a-zçğıöşü])")
 
 
 def _code_key(text: str) -> tuple[int, ...] | None:
@@ -303,12 +336,15 @@ def arithmetic_checks(table: Table) -> None:
     is_total = {r: _looks_total(label(r)) for r in range(table.n_rows)}
 
     code_col = _code_col(table, num_cols[0], notes)
+    formula_jobs = _formula_jobs(table, code_col, num_cols[0], label)
+    formula_rows = {r for r, *_ in formula_jobs}
+    _run_jobs(table, formula_jobs, num_cols, "formül")
     if code_col is not None:
-        _hierarchy_checks(table, code_col, num_cols, data, label, is_total)
+        _hierarchy_checks(table, code_col, num_cols, data, label, is_total, formula_rows)
     else:
         # --- sütun toplamları: 'Toplam ...' / BÜYÜK HARFLİ ara toplam satırı = üstündeki kalemlerin toplamı
         for r in data:
-            if not is_total[r]:
+            if not is_total[r] or r in formula_rows:
                 continue
             results = []
             for j in num_cols:
@@ -344,8 +380,11 @@ def arithmetic_checks(table: Table) -> None:
         for r in data:
             tot = _val(table.cell_at(r, last))
             vals = [_val(table.cell_at(r, j)) for j in parts]
-            if tot is None or any(v is None for v in vals):
-                continue  # doğrulanamayan satır: ne tuttu ne tutmadı
+            filled = sum(1 for j in parts if (c := table.cell_at(r, j)) is not None and c.text.strip())
+            if tot is None or any(v is None for v in vals) or filled < 2 or not any(vals):
+                # doğrulanamayan satır: yalnız açılış/kapanış değeri olan 'Net kayıtlı değer' ya da bölümlere
+                # dağıtılmamış, yalnız Toplam sütununda yer alan kalem ('Vergi gideri  --  --  --  (6.588.661)')
+                continue
             results.append((r, _close(sum(vals), tot)))
         known = [ok for _, ok in results]
         if not known or sum(known) / len(known) < 0.6:
@@ -360,7 +399,66 @@ def arithmetic_checks(table: Table) -> None:
             _record(table, cells, ok, desc, "satır toplamı")
 
 
-def _hierarchy_checks(table, code_col, num_cols, data, label, is_total) -> None:
+def _formula_jobs(table: Table, code_col: int | None, first_val: int, label) -> list[tuple]:
+    """Etiketinde formül olan satırlar: '(I+II+III)', '(A+B)', '(4+8)', '(=1+2a+3-10-11)'.
+    Terimler kod sütunundan ('I.') ya da etiketin başındaki koddan ('2a. Parasal ...', 'A. BİLANÇO ...') bulunur."""
+    jobs = []
+    for r in range(table.n_rows):
+        m = _FORMULA_RE.search(label(r))
+        if not m:
+            continue
+        kids, signs = [], []
+        for sg, term in _TERM_RE.findall(m.group(1)):
+            q = _term_row(table, term, r, code_col, first_val)
+            if q is None:
+                kids = []
+                break
+            kids.append(q)
+            signs.append(-1 if sg == "-" else 1)
+        if len(kids) >= 2:
+            jobs.append((r, kids, signs, f"'{label(r)[:40]}' = {m.group(0)}"))
+    return jobs
+
+
+def _term_row(table: Table, term: str, r: int, code_col: int | None, first_val: int) -> int | None:
+    key = _code_key(term + ".") if re.fullmatch(r"\d{1,3}|[IVXLC]+", term) else None
+    prefix = re.compile(rf"^{re.escape(term)}[.)]\s")
+    cands = []
+    for q in range(table.n_rows):
+        if q == r:
+            continue
+        if code_col is not None and key is not None:
+            c = table.cell_at(q, code_col)
+            if c is not None and c.col == code_col and _code_key(c.text) == key:
+                cands.append(q)
+                continue
+        for j in range(first_val):
+            c = table.cell_at(q, j)
+            if c is not None and c.col == j and prefix.match(c.text.strip() + " "):
+                cands.append(q)
+                break
+    return min(cands, key=lambda q: abs(q - r)) if cands else None
+
+
+def _run_jobs(table: Table, jobs: list[tuple], num_cols: list[int], kind: str) -> None:
+    for r, kids, signs, what in jobs:
+        for j in num_cols:
+            target = table.cell_at(r, j)
+            tv = _val(target)
+            vals = [_val(table.cell_at(k, j)) for k in kids]
+            if tv is None or any(v is None for v in vals) or (tv == 0 and not any(vals)):
+                continue  # doğrulanamaz ya da hepsi boş/tire: bilgi taşımaz
+            ok = _close(sum(v * sg for v, sg in zip(vals, signs)), tv)
+            if not ok and any(sg < 0 for sg in signs) and kind != "formül":
+                ok = _close(sum(vals), tv)  # '(-)' etiketli kalem tabloda zaten negatif yazılmış olabilir
+            cells = [table.cell_at(k, j) for k in kids] + [target]
+            if not ok:
+                ok = _try_fix(table, cells, lambda: _close(
+                    sum((_val(table.cell_at(k, j)) or 0) * sg for k, sg in zip(kids, signs)), _val(target)))
+            _record(table, cells, ok, f"sütun {j + 1}: {what}", kind)
+
+
+def _hierarchy_checks(table, code_col, num_cols, data, label, is_total, formula_rows=frozenset()) -> None:
     """Kodlu finansal tablolar: üst kalem = alt kalemlerinin toplamı ('(-)' işaretli kalemler çıkarılır).
     Kodsuz 'Toplam' satırı = üstündeki en üst düzey kalemlerin toplamı (ör. VARLIKLAR TOPLAMI = I + ... + X)."""
     code_of = {}
@@ -389,36 +487,7 @@ def _hierarchy_checks(table, code_col, num_cols, data, label, is_total) -> None:
                 kids.append(q)
         return kids
 
-    def letter_row(letter: str) -> int | None:
-        for q in range(table.n_rows):
-            for j in range(code_col + 2):
-                c = table.cell_at(q, j)
-                if c is not None and re.match(rf"^{letter}\.\s", c.text.strip() + " "):
-                    return q
-        return None
-
     jobs = []  # (üst satır, alt satırlar, işaretler, açıklama)
-    formula_rows = set()
-    for r in range(table.n_rows):
-        m = _FORMULA_RE.search(label(r))
-        if not m:
-            continue
-        kids, signs = [], []
-        for sg, term in re.findall(r"([+\-]?)\s*([IVXLC]+|[A-Z])(?![a-zçğıöşü])", m.group(1)):
-            if len(term) == 1 and term not in "IVXLC":
-                q = letter_row(term)
-            else:
-                key = _code_key(term + ".")
-                cands = [q for q in coded if code_of[q] == key]
-                q = min(cands, key=lambda q: abs(q - r)) if cands else None
-            if q is None or q == r:
-                kids = []
-                break
-            kids.append(q)
-            signs.append(-1 if sg == "-" else 1)
-        if len(kids) >= 2:
-            jobs.append((r, kids, signs, f"'{label(r)[:40]}' = {m.group(0)}"))
-            formula_rows.add(r)
     for r in coded:
         if r in formula_rows:
             continue
@@ -434,19 +503,22 @@ def _hierarchy_checks(table, code_col, num_cols, data, label, is_total) -> None:
             if len(kids) >= 2 and r not in formula_rows:
                 jobs.append((r, kids, [sign(k) for k in kids], f"'{label(r)[:40]}' = üstündeki ana kalemlerin toplamı"))
             start = r + 1
-    for r, kids, signs, what in jobs:
-        for j in num_cols:
-            target = table.cell_at(r, j)
-            tv = _val(target)
-            vals = [_val(table.cell_at(k, j)) for k in kids]
-            if tv is None or any(v is None for v in vals) or (tv == 0 and not any(vals)):
-                continue  # doğrulanamaz ya da hepsi boş/tire: bilgi taşımaz
-            ok = _close(sum(v * sg for v, sg in zip(vals, signs)), tv) or _close(sum(vals), tv)
-            cells = [table.cell_at(k, j) for k in kids] + [target]
-            if not ok:
-                ok = _try_fix(table, cells, lambda: _close(
-                    sum((_val(table.cell_at(k, j)) or 0) * sg for k, sg in zip(kids, signs)), _val(target)))
-            _record(table, cells, ok, f"sütun {j + 1}: {what}", "kalem toplamı")
+    _run_jobs(table, jobs, num_cols, "kalem toplamı")
+
+
+def _inline_kind(label: str) -> str | None:
+    """Etiket başındaki madde kodunun türü: 'A.' → 'harf', 'II.' → 'roma', '1.' / '2a.' → 'sayı', 'i.' → 'küçük'."""
+    m = re.match(r"^([A-Za-z]{1,4}|\d{1,3}[a-z]?)[.)]\s", label.strip() + " ")
+    if not m:
+        return None
+    t = m.group(1)
+    if t[0].isdigit():
+        return "sayı"
+    if t.islower():
+        return "küçük" if re.fullmatch(r"[ivx]+", t) or len(t) == 1 else None
+    if len(t) == 1:
+        return "harf"
+    return "roma" if re.fullmatch(r"[IVXLC]+", t) else None
 
 
 def _check_column_total(table, r, j, data, is_total, label):
@@ -464,6 +536,11 @@ def _check_column_total(table, r, j, data, is_total, label):
             yield detail_since_prev_total
             if prev_total is not None:  # ör. ESAS FAALİYET KÂRI = BRÜT KÂR + gelir/giderler
                 yield [prev_total] + detail_since_prev_total
+        # 3) etiketin başındaki koda göre en üst düzey kalemler: 'Toplam' = A + B + C + D (i., ii. alt kalemleri hariç)
+        kinds = {k: _inline_kind(label(k)) for k in above}
+        first = next((kinds[k] for k in above if kinds[k]), None)
+        if first:
+            yield [k for k in above if kinds[k] == first]
         for s in range(len(above) - 1, -1, -1):
             blk = above[s:]
             yield [k for k in blk if not is_total[k]]
@@ -576,8 +653,20 @@ def spelling_check(table: Table) -> None:
             c.alt_text = suggestion
 
 
-def score_table(table: Table, spellcheck: bool = True) -> None:
-    """Sinyalleri birleştirip her dolu hücreye 0-100 skor verir."""
+def score_table(table: Table, spellcheck: bool = True, rounding: float = 0.0) -> None:
+    """Sinyalleri birleştirip her dolu hücreye 0-100 skor verir.
+
+    rounding: toplam kontrollerinde kabul edilen yuvarlama farkı (birim). Metin katmanında 1 verilir: karakterler
+    kesin olduğundan küçük fark kaynağın yuvarlamasıdır (ör. enerji tüketimi tablosunda 356.868 / 356.867).
+    """
+    _ROUNDING["units"] = rounding
+    try:
+        _score_table(table, spellcheck)
+    finally:
+        _ROUNDING["units"] = 0.0
+
+
+def _score_table(table: Table, spellcheck: bool) -> None:
     for c in table.cells:
         c.ocr_text = c.text
     normalize_numeric_cells(table)

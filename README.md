@@ -152,7 +152,7 @@ python -m pdf2table rapor.pdf --engine auto         # dijital PDF'te metin katma
 | Seçenek | Açıklama |
 |---|---|
 | `--engine ocr` (vars.) | Her sayfa OCR'lanır |
-| `--engine auto` | Metin katmanı sağlamsa onu kullanır, yoksa/bozuksa OCR |
+| `--engine auto` | Metin katmanı sağlamsa onu kullanır, yoksa/bozuksa OCR. Dijital raporlar için önerilen mod (aşağıya bakın) |
 | `--dpi 300` | Görüntüleme çözünürlüğü (küçük puntolu raporlarda 400 deneyin) |
 | `--workers N` | Sayfaları paralel işler |
 | `--min-rows 3` | Çizgisiz tablo sayılması için en az satır |
@@ -237,6 +237,32 @@ klasöründe zaten hazır.
 
 Hız: 4 çekirdekte sayfa başına ~2 sn (OCR), metin katmanıyla ~0,2 sn.
 
+### Dijital PDF'ler (`--engine auto`)
+
+Dijital raporlarda karakterler metin katmanından kesin olarak okunur; hatalar yalnız satır/sütun yerleşiminden
+doğabilir. Bu yüzden metin katmanı şu denetimlerden geçer:
+
+* **Bozuk glifler:** Unicode eşlemesi eksik fontlar `�` üretir (ör. kalın yazılmış `1�057�394`, `31�12�2025`).
+  Rakamlar arasındaki bozuk glif, aynı fonttaki `.` / `,` genişliğiyle karşılaştırılarak ya da sayı biçiminden onarılır.
+  Onarılamayan kelimeler (kalın başlıklar gibi) sayfa görüntüsünden OCR ile yeniden okunur ve güveni 90'ın altında
+  tutulur, böylece güven raporunda görünürler. `%2`'den fazlası bozuk olan sayfa tamamen OCR'lanır.
+* **Görünmeyen metin:** Metin katmanında olup sayfada görünmeyen yazılar atılır, ör. beyaz kutuyla örtülmüş eski bir
+  ara toplam satırı. Kelime kutusunda mürekkep ölçülür.
+* **Bitişik glifler:** Bazı PDF'lerde tek bir sayı parçalara bölünür (`2` + `9.617.923`, `(` + `98.870)`). Arada boşluk
+  karakteri olmayan bitişik parçalar birleştirilir.
+* **Sütun sınırları:** Sayfada boşluk karakterleri varsa, arada boşluk karakteri olmayan kelimeler aynı öbeğe
+  katılmaz. Örneğin başlıktaki `Transfer` ile yan sütundaki `varlık değer artışı` ayrı kalır.
+* **Yazı kalınlığı:** Kalın ara başlık (`Maliyet / yeniden değerlenmiş değer`), altındaki normal yazılı kalemle
+  birleştirilmez. İki satıra taşan bir etiketin satırları ise aynı fontla yazıldığı için birleştirilir.
+* **Yuvarlama:** Toplam kontrollerinde ±1 birim yuvarlama farkı kabul edilir. Bu yalnız metin katmanında geçerlidir;
+  OCR'da son hanedeki bir okuma hatası da küçük fark ürettiği için tolerans yoktur.
+
+GT dosyası olmayan bir raporun kalitesi `python tests/quality.py cikti/rapor_tablolar.json -v` ile ölçülür.
+Komut toplam kontrollerinin başarısını, toplamla doğrulanan sayısal hücre oranını ve tutmayan kontrolleri listeler.
+
+Bir toplam kontrolü tutmuyorsa sebep her zaman çıkarma hatası değildir. Örnek Vestel raporunda 2024 TRİK tablosunun
+USD/EUR/GBP toplamları kalemlerin toplamına eşit değildir; bu, kaynak belgedeki bir tutarsızlıktır.
+
 ## Bilinen sınırlar / ipuçları
 
 * OCR hatası hiçbir zaman sıfır değildir: **Güven Raporu** sayfasını ve renkli hücreleri kontrol edin. Dijital
@@ -246,3 +272,6 @@ Hız: 4 çekirdekte sayfa başına ~2 sn (OCR), metin katmanıyla ~0,2 sn.
 * Birden çok sütunu kapsayan üst başlıklar ('Sınırlı Denetimden Geçmiş / CARİ DÖNEM' → TP, YP, Toplam) yalnız
   ortalandıkları sütuna yazılır, birleşik hücre olarak çıkmaz. Değerlerin yerini etkilemez.
 * Yatay (landscape) döndürülmüş sayfalar için otomatik 90° döndürme henüz yok.
+* Hücrelerinde çok satırlı metin bulunan, çizgisiz metin ağırlıklı tablolarda (hedef/KPI tabloları) satırlar
+  bölünebilir. Sayısal tablolar bundan etkilenmez.
+* Özkaynak değişim tablosundaki "Dönem Sonu = Dönem Başı + hareketler" ilişkisi henüz denetlenmiyor.

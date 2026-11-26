@@ -120,8 +120,11 @@ def _merge_cells(a: Cell, b: Cell) -> Cell:
     text = " ".join(t for t in (a.text.strip(), b.text.strip()) if t)
     confs = [c for c in (a.conf, b.conf) if c is not None]
     mins = [c for c in (a.min_conf, b.min_conf) if c is not None]
+    bold = a.bold if not a.text.strip() or not b.text.strip() or a.bold == b.bold else None
+    if not a.text.strip():
+        bold = b.bold
     return Cell(a.row, a.col, text, conf=(sum(confs) / len(confs)) if confs else None,
-                min_conf=min(mins) if mins else None, bbox=_union(a.bbox, b.bbox))
+                min_conf=min(mins) if mins else None, bbox=_union(a.bbox, b.bbox), bold=bold)
 
 
 def build_borderless(words: list[Word], width: int, merge_header: bool = True,
@@ -206,6 +209,15 @@ def _merge_header_rows(grid: Grid) -> Grid:
     return [head] + grid[k:]
 
 
+_GENITIVE = re.compile(r"(?:lar|ler)[ıi]n$|[nN][ıiuü]n$")  # 'yatırımların', 'kredilerin', 'bankanın'
+
+
+def _all_caps(t: str) -> bool:
+    letters = [ch for ch in t if ch.isalpha()]
+    return len(letters) >= 3 and all(ch.isupper() for ch in letters)
+
+
+_INLINE_CODE = re.compile(r"^(?:\d{1,3}[a-zçğıöşü]?|[IVXLC]{1,5}|[ivx]{1,5}|[a-zçğıöşü])[.)]\s")  # '2a.', 'IV.', 'ii.', 'b)'
 _CODE_RE = re.compile(r"^(?:[IVXLC]+|\d{1,3})(?:\.\d{1,3})*\.?$|^[a-zçğıöşü]\)$|^\(\d{1,2}\)$")
 _CONNECTORS = {"ve", "veya", "ile", "ya", "da", "de", "ait", "olan", "için", "göre", "dair", "ilişkin", "bağlı",
                "kar", "kâr", "zarar", "diğer", "the", "and", "of", "or", "&"}
@@ -266,17 +278,32 @@ def _merge_wrapped_labels(grid: Grid) -> Grid:
         return " ".join(ts)
 
     def full(row):
+        # sütun sonuna dayanmış VE başlı başına uzun (~20+ karakter) satır: kısa etiketli tablolarda 'Altın'
+        # gibi bir kelime de sütun sonuna yakın düşer, ama taşıp kayan bir etiket değildir
         js = [j for j in lab if row[j].text.strip() and row[j].bbox and j in ext]
-        return bool(js) and row[js[-1]].bbox[2] >= ext[js[-1]] - 2 * h
+        if not js:
+            return False
+        c = row[js[-1]]
+        return c.bbox[2] >= ext[js[-1]] - 2 * h and c.bbox[2] - c.bbox[0] >= 10 * h
 
     def ends_open(row):
         t = label_text(row)
         last = t.split()[-1].lower() if t.split() else ""
-        return last in _CONNECTORS or t.endswith((",", "-", "/", "("))
+        # Türkçe tamlayan eki ('Yatırımların', 'Şirketin' değil 'Bankanın'): ardından bir baş isim gelmeli
+        return last in _CONNECTORS or t.endswith((",", "-", "/", "(")) or bool(_GENITIVE.search(last))
+
+    def caps_pair(a, b):
+        """Aynı kalınlıkta, tamamı büyük harfli iki satır: 'SÜRDÜRÜLEN FAALİYETLER VERGİ' / 'ÖNCESİ KARI / ZARARI'.
+        Büyük harfli ara başlıkların altındaki kalemler farklı kalınlıkta yazıldığından (weight_break) etkilenmez."""
+        ta, tb = label_text(a), label_text(b)
+        wa = {c.bold for c in a[:first_val] if c.text.strip()}
+        wb = {c.bold for c in b[:first_val] if c.text.strip()}
+        return (len(wa) == 1 and wa == wb and None not in wa and _all_caps(ta) and _all_caps(tb))
 
     def starts_lower(row):
+        # 'ii. B ve C maddeleri ...' küçük harfle başlasa da yeni bir kalemdir, devam satırı değil
         t = label_text(row)
-        return bool(t) and t[0].islower()
+        return bool(t) and t[0].islower() and not _INLINE_CODE.match(t)
 
     def adjacent(a, b):
         ya = max((c.bbox[3] for c in a if c.text.strip() and c.bbox), default=None)
@@ -306,21 +333,40 @@ def _merge_wrapped_labels(grid: Grid) -> Grid:
             return False
         return not any(a[j].text.strip() and b[j].text.strip() for j in range(first_val, len(a)))
 
+    def inline_code(row):
+        return bool(_INLINE_CODE.match(label_text(row)))
+
+    def weight_break(a, b):
+        """Kalın ara başlık ('Maliyet / yeniden değerlenmiş değer') altındaki normal yazılı kalem ('Arsalar')
+        ayrı satırdır; taşan bir etiketin satırları aynı fontla yazılır (yalnız metin katmanında bilinir)."""
+        wa = {row_c.bold for row_c in a[:first_val] if row_c.text.strip() and not _CODE_RE.match(row_c.text.strip())}
+        wb = {row_c.bold for row_c in b[:first_val] if row_c.text.strip() and not _CODE_RE.match(row_c.text.strip())}
+        return len(wa) == 1 and len(wb) == 1 and None not in wa | wb and wa != wb
+
+    def hanging(a, b):
+        """Asılı girinti: '2a. Parasal Finansal Varlıklar (Kasa, Banka' / '    Hesapları dahil)'."""
+        xa, xb = label_x0(a), label_x0(b)
+        return inline_code(a) and not inline_code(b) and xa is not None and xb is not None and xb > xa + 0.5 * h
+
     # 1) üstteki parça alttaki satıra: değerler etiketin son satırında
     out: Grid = []
     for row in grid:
-        if out and adjacent(out[-1], row) and not (code(out[-1]) and code(row)) and (
+        if out and adjacent(out[-1], row) and not (code(out[-1]) and code(row)) and not (
+                inline_code(out[-1]) and inline_code(row)) and not weight_break(out[-1], row) and (
                 (label_only(out[-1]) and (label_only(row) or texts(row, range(first_val, len(row)))) and (
                     full(out[-1]) or ends_open(out[-1]) or starts_lower(row) or not label_text(row)
-                    or (texts(row, range(first_val, len(row))) and indented_pair(out[-1], row))))
+                    or (texts(row, range(first_val, len(row))) and indented_pair(out[-1], row))
+                    or hanging(out[-1], row)
+                    or (texts(row, range(first_val, len(row))) and caps_pair(out[-1], row))))
                 or complementary(out[-1], row)):
             row = _merge_rows(out.pop(), row)
         out.append(row)
     # 2) alttaki devam parçası üstteki satıra: küçük harfle başlayan / bağlaçla açık kalan etiket
     res: Grid = []
     for row in out:
-        if res and label_only(row) and not code(row) and adjacent(res[-1], row) and label_text(res[-1]) and (
-                starts_lower(row) or ends_open(res[-1])):
+        if (res and label_only(row) and not code(row) and not inline_code(row) and adjacent(res[-1], row)
+                and label_text(res[-1]) and not weight_break(res[-1], row)
+                and (starts_lower(row) or ends_open(res[-1]))):
             prev = res[-1]
             j = max(j for j in lab if row[j].text.strip())
             prev[j] = _merge_cells(prev[j], row[j]) if prev[j].text.strip() else row[j]
