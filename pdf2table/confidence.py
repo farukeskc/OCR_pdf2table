@@ -21,13 +21,12 @@ import numpy as np
 
 from .models import Cell, Table
 from .layout import group_lines
-from .numbers import clean_cell_text, clean_numeric_text, looks_numeric, parse_number, regroup_thousands
+from .numbers import clean_cell_text, clean_numeric_text, is_dash, looks_numeric, parse_number, regroup_thousands
 from .ocr import ocr_words
 from .spelling import check_label, fold
 
 HIGH, MEDIUM = 90.0, 70.0
 _TOTAL_RE = re.compile(r"\b(toplam|toplamı|total)\b", re.IGNORECASE)
-_DASH = {"-", "—", "–"}
 
 
 _CORRECTION_PREFIXES = ("toplam kontrolüyle düzeltildi", "binlik ayraç düzeltildi", "Türkçe karakter düzeltildi",
@@ -99,7 +98,7 @@ def _same(a: str, b: str, numeric: bool) -> bool:
 def _shape(text: str) -> tuple | None:
     """Sayının biçim imzası: (yüzde mi, ondalık türü). Sayı değilse None."""
     t = clean_numeric_text(text).strip()
-    if not t or t in _DASH or not any(ch.isdigit() for ch in t):
+    if not t or is_dash(t) or not any(ch.isdigit() for ch in t):
         return None
     pct = t.endswith("%")
     core = t.strip("()%-")
@@ -220,7 +219,7 @@ def _val(c: Cell | None, use_alt: bool = False):
     if c is None:
         return 0
     t = (c.alt_text if use_alt and c.alt_text else c.text).strip()
-    if not t or t in _DASH:
+    if not t or is_dash(t):
         return 0
     return parse_number(t)
 
@@ -229,59 +228,225 @@ def _close(a, b) -> bool:
     return a is not None and b is not None and abs(a - b) <= max(0.011, 1e-9 * abs(b))
 
 
+_CODE_RE = re.compile(r"^(?:[IVXLC]+|\d{1,3})(?:\.\d{1,3})*\.?$")
+_ROMAN = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
+# etiketteki toplam formülü: 'A. BİLANÇO DIŞI YÜKÜMLÜLÜKLER (I+II+III)', 'TOPLAMI (A+B)'
+_FORMULA_RE = re.compile(r"\(((?:[IVXLC]+|[A-Z])(?:\s*[+\-]\s*(?:[IVXLC]+|[A-Z]))+)\)")
+
+
+def _code_key(text: str) -> tuple[int, ...] | None:
+    """'II.' -> (2,), '2.4.1' -> (2, 4, 1); kalem kodu değilse None."""
+    t = text.strip()
+    if not _CODE_RE.match(t):
+        return None
+    parts = [p for p in t.rstrip(".").split(".") if p]
+    head = parts[0]
+    if head.isdigit():
+        first = int(head)
+    else:
+        vals = [_ROMAN[ch] for ch in head]
+        first = sum(-v if i + 1 < len(vals) and v < vals[i + 1] else v for i, v in enumerate(vals))
+    return (first, *(int(p) for p in parts[1:]))
+
+
+def _value_cols(table: Table, data: list[int]) -> list[int]:
+    """Gövde hücrelerinin çoğu sayı ya da tire olan sütunlar (etiket/dipnot sütunları hariç)."""
+    out = []
+    for j in range(1, table.n_cols):
+        vals = [c.text for r in data if (c := table.cell_at(r, j)) is not None and c.col == j and c.text.strip()]
+        if vals and sum(1 for v in vals if is_dash(v) or parse_number(v) is not None) >= 0.6 * len(vals):
+            out.append(j)
+    return out
+
+
+def _label_of(table: Table, r: int, first_val: int) -> str:
+    """Satır etiketi: değer sütunlarından önceki, en çok harf içeren hücre."""
+    best = ""
+    for j in range(first_val):
+        c = table.cell_at(r, j)
+        t = c.text.strip() if c is not None else ""
+        if sum(ch.isalpha() for ch in t) > sum(ch.isalpha() for ch in best):
+            best = t
+    return best
+
+
+def _code_col(table: Table, first_val: int, notes: set[int] = frozenset()) -> int | None:
+    """Kalem kodu sütunu ('I.', '1.1', '2.4.1'): etiket sütununun solunda, dolu hücrelerinin en az yarısı kod.
+    Etiketin sağındaki dipnot sütunu ('18', '19') kod sayılmaz."""
+    letters = {j: sum(ch.isalpha() for c in table.cells if c.col == j for ch in c.text) for j in range(first_val)}
+    label_col = max(letters, key=letters.get, default=0)
+    for j in range(label_col):
+        if j in notes:
+            continue
+        vals = [c.text for c in table.cells if c.col == j and c.text.strip()]
+        codes = [v for v in vals if _code_key(v) is not None]
+        if len(codes) >= 3 and len(codes) >= 0.5 * len(vals):
+            return j
+    return None
+
+
+def _header_text(table: Table, j: int, first_data: int) -> str:
+    return " ".join(c.text for r in range(first_data) if (c := table.cell_at(r, j)) is not None and c.text)
+
+
 def arithmetic_checks(table: Table) -> None:
-    """Toplam satırları (sütun toplamı) ve toplam sütunu (satır toplamı) kontrolleri."""
+    """Toplam kontrolleri: kalem kodu hiyerarşisi (1.1 = 1.1.1 + 1.1.2 ...), 'Toplam ...' satırları
+    (sütun toplamı) ve 'Toplam' başlıklı sütunlar (satır toplamı, ör. TP + YP = Toplam)."""
     data = _data_rows(table)
     if not data:
         return
     notes = _note_cols(table)
-    num_cols = [j for j in range(1, table.n_cols) if j not in notes]
-    label = lambda r: (table.cell_at(r, 0).text if table.cell_at(r, 0) else "")  # noqa: E731
+    num_cols = [j for j in _value_cols(table, data) if j not in notes]
+    if not num_cols:
+        return
+    label = lambda r: _label_of(table, r, num_cols[0])  # noqa: E731
     is_total = {r: _looks_total(label(r)) for r in range(table.n_rows)}
 
-    # --- sütun toplamları: 'Toplam ...' / BÜYÜK HARFLİ ara toplam satırı = üstündeki kalemlerin toplamı
-    for r in data:
-        if not is_total[r]:
-            continue
-        results = []
-        for j in num_cols:
-            tc = table.cell_at(r, j)
-            if tc is None or tc.col != j or parse_number(tc.text) is None:
+    code_col = _code_col(table, num_cols[0], notes)
+    if code_col is not None:
+        _hierarchy_checks(table, code_col, num_cols, data, label, is_total)
+    else:
+        # --- sütun toplamları: 'Toplam ...' / BÜYÜK HARFLİ ara toplam satırı = üstündeki kalemlerin toplamı
+        for r in data:
+            if not is_total[r]:
                 continue
-            results.append(_check_column_total(table, r, j, data, is_total, label))
-        if not results:
-            continue
-        if not any(ok for ok, _, _ in results):
-            # Hiçbir sütunda tutmuyor: büyük olasılıkla toplam satırı değil (ör. 'Toplam kapsamlı gelir')
-            table.checks.append({"tür": "sütun toplamı", "sonuç": "belirsiz", "hücreler": [],
-                                 "açıklama": f"'{label(r)[:40]}' satırı için üstteki kalemlerden "
-                                             "toplam oluşturulamadı (toplam satırı olmayabilir)"})
-            continue
-        for ok, cells, desc in results:
-            _record(table, cells, ok, desc, "sütun toplamı")
+            results = []
+            for j in num_cols:
+                tc = table.cell_at(r, j)
+                if tc is None or tc.col != j or parse_number(tc.text) is None:
+                    continue
+                results.append(_check_column_total(table, r, j, data, is_total, label))
+            if not results:
+                continue
+            if not any(ok for ok, _, _ in results):
+                # Hiçbir sütunda tutmuyor: büyük olasılıkla toplam satırı değil (ör. 'Toplam kapsamlı gelir')
+                table.checks.append({"tür": "sütun toplamı", "sonuç": "belirsiz", "hücreler": [],
+                                     "açıklama": f"'{label(r)[:40]}' satırı için üstteki kalemlerden "
+                                                 "toplam oluşturulamadı (toplam satırı olmayabilir)"})
+                continue
+            for ok, cells, desc in results:
+                _record(table, cells, ok, desc, "sütun toplamı")
 
-    # --- satır toplamı: son sayısal sütun = diğer sayısal sütunların toplamı
-    if len(num_cols) >= 3:
-        last, parts = num_cols[-1], num_cols[:-1]
+    # --- satır toplamı: 'Toplam' başlıklı her sütun = kendisinden önceki (bir önceki Toplam'a kadarki) sütunlar
+    first_data = data[0]
+    tot_cols = [j for j in num_cols if _TOTAL_RE.search(_header_text(table, j, first_data))]
+    groups: list[tuple[list[int], int, bool]] = []
+    prev = -1
+    for t in tot_cols:
+        parts = [j for j in num_cols if prev < j < t]
+        if len(parts) >= 2:
+            groups.append((parts, t, True))
+        prev = t
+    if not groups and len(num_cols) >= 3:
+        groups.append((num_cols[:-1], num_cols[-1], False))
+    for parts, last, header_says_total in groups:
         results = []
         for r in data:
             tot = _val(table.cell_at(r, last))
             vals = [_val(table.cell_at(r, j)) for j in parts]
             if tot is None or any(v is None for v in vals):
-                results.append((r, None))
-                continue
+                continue  # doğrulanamayan satır: ne tuttu ne tutmadı
             results.append((r, _close(sum(vals), tot)))
-        known = [ok for _, ok in results if ok is not None]
-        head = table.cell_at(0, last)
-        header_says_total = head is not None and _TOTAL_RE.search(head.text or "")
-        if known and (header_says_total or sum(known) / len(known) >= 0.6):
-            for r, ok in results:
-                cells = [table.cell_at(r, j) for j in parts + [last]]
-                desc = f"satır {r + 1}: '{label(r)[:40]}' → son sütun = diğer sütunların toplamı"
-                if ok is False:
-                    ok = _try_fix(table, cells, lambda: _close(sum(_val(table.cell_at(r, j)) or 0 for j in parts),
-                                                                 _val(table.cell_at(r, last))))
-                _record(table, cells, ok, desc, "satır toplamı")
+        known = [ok for _, ok in results]
+        if not known or sum(known) / len(known) < 0.6:
+            continue  # sütun başlığı 'Toplam' olsa da toplam değil (ör. NSFR'de ağırlıklı tutar)
+        for r, ok in results:
+            cells = [table.cell_at(r, j) for j in parts + [last]]
+            desc = (f"satır {r + 1}: '{label(r)[:40]}' → sütun {last + 1} = sütun "
+                    + "+".join(str(j + 1) for j in parts))
+            if not ok:
+                ok = _try_fix(table, cells, lambda: _close(sum(_val(table.cell_at(r, j)) or 0 for j in parts),
+                                                             _val(table.cell_at(r, last))))
+            _record(table, cells, ok, desc, "satır toplamı")
+
+
+def _hierarchy_checks(table, code_col, num_cols, data, label, is_total) -> None:
+    """Kodlu finansal tablolar: üst kalem = alt kalemlerinin toplamı ('(-)' işaretli kalemler çıkarılır).
+    Kodsuz 'Toplam' satırı = üstündeki en üst düzey kalemlerin toplamı (ör. VARLIKLAR TOPLAMI = I + ... + X)."""
+    code_of = {}
+    for r in range(table.n_rows):
+        c = table.cell_at(r, code_col)
+        k = _code_key(c.text) if c is not None and c.col == code_col else None
+        if k is not None:
+            code_of[r] = k
+    coded = sorted(code_of)
+
+    def sign(r: int) -> int:
+        return -1 if "(-)" in label(r).replace(" ", "") else 1
+
+    def block_kids(r: int) -> list[int]:
+        """Kodu k olan satırın doğrudan alt kalemleri: k'den sonra, aynı ya da üst düzey bir kod gelene kadar
+        (özkaynak değişim tablosunda 'XI.' hem önceki hem cari dönemde geçer)."""
+        k = code_of[r]
+        kids = []
+        for q in coded:
+            if q <= r:
+                continue
+            kq = code_of[q]
+            if len(kq) <= len(k):
+                break
+            if len(kq) == len(k) + 1 and kq[:len(k)] == k:
+                kids.append(q)
+        return kids
+
+    def letter_row(letter: str) -> int | None:
+        for q in range(table.n_rows):
+            for j in range(code_col + 2):
+                c = table.cell_at(q, j)
+                if c is not None and re.match(rf"^{letter}\.\s", c.text.strip() + " "):
+                    return q
+        return None
+
+    jobs = []  # (üst satır, alt satırlar, işaretler, açıklama)
+    formula_rows = set()
+    for r in range(table.n_rows):
+        m = _FORMULA_RE.search(label(r))
+        if not m:
+            continue
+        kids, signs = [], []
+        for sg, term in re.findall(r"([+\-]?)\s*([IVXLC]+|[A-Z])(?![a-zçğıöşü])", m.group(1)):
+            if len(term) == 1 and term not in "IVXLC":
+                q = letter_row(term)
+            else:
+                key = _code_key(term + ".")
+                cands = [q for q in coded if code_of[q] == key]
+                q = min(cands, key=lambda q: abs(q - r)) if cands else None
+            if q is None or q == r:
+                kids = []
+                break
+            kids.append(q)
+            signs.append(-1 if sg == "-" else 1)
+        if len(kids) >= 2:
+            jobs.append((r, kids, signs, f"'{label(r)[:40]}' = {m.group(0)}"))
+            formula_rows.add(r)
+    for r in coded:
+        if r in formula_rows:
+            continue
+        kids = block_kids(r)
+        if len(kids) >= 2:
+            jobs.append((r, kids, [sign(k) for k in kids],
+                         f"kalem {table.cell_at(r, code_col).text.strip()} = alt kalemlerinin toplamı"))
+    top = min((len(k) for k in code_of.values()), default=0)
+    start = 0
+    for r in data:
+        if r not in code_of and is_total[r]:
+            kids = [k for k in coded if start <= k < r and len(code_of[k]) == top]
+            if len(kids) >= 2 and r not in formula_rows:
+                jobs.append((r, kids, [sign(k) for k in kids], f"'{label(r)[:40]}' = üstündeki ana kalemlerin toplamı"))
+            start = r + 1
+    for r, kids, signs, what in jobs:
+        for j in num_cols:
+            target = table.cell_at(r, j)
+            tv = _val(target)
+            vals = [_val(table.cell_at(k, j)) for k in kids]
+            if tv is None or any(v is None for v in vals) or (tv == 0 and not any(vals)):
+                continue  # doğrulanamaz ya da hepsi boş/tire: bilgi taşımaz
+            ok = _close(sum(v * sg for v, sg in zip(vals, signs)), tv) or _close(sum(vals), tv)
+            cells = [table.cell_at(k, j) for k in kids] + [target]
+            if not ok:
+                ok = _try_fix(table, cells, lambda: _close(
+                    sum((_val(table.cell_at(k, j)) or 0) * sg for k, sg in zip(kids, signs)), _val(target)))
+            _record(table, cells, ok, f"sütun {j + 1}: {what}", "kalem toplamı")
 
 
 def _check_column_total(table, r, j, data, is_total, label):
@@ -308,8 +473,8 @@ def _check_column_total(table, r, j, data, is_total, label):
     best = None
     prev_total = next((k for k in reversed(above) if is_total[k]), None)
     for rows in candidate_sets():
-        if not rows:
-            continue
+        if len(rows) < 2:
+            continue  # tek satırla eşitlik toplam değildir (ör. Toplam Yükümlülükler = Toplam Varlıklar)
         vals = [_val(table.cell_at(k, j)) for k in rows]
         if any(v is None for v in vals):
             continue

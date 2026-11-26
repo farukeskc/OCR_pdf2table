@@ -37,7 +37,7 @@ hesaplanır:
 | OCR güveni | Hücredeki kelimelerin en düşük Tesseract güveni (başlangıç değeri) |
 | İkinci okuma | Her hücre ayrı kırpılıp farklı ölçekte yeniden okunur; sayılar uyuşmazsa skor ≤ 45 |
 | Sütun biçimi | Sütundaki diğer değerlere uymayan biçim (ör. tek ondalıklı yüzdeler arasında `21%`) → skor ≤ 55; ikinci okuma sütuna uyuyorsa o kullanılır |
-| Toplam kontrolü | "Toplam…" ve BÜYÜK HARFLİ ara toplam satırları (BRÜT KÂR, DÖNEM KÂRI…) ile toplam sütunu doğrulanır. Tutan hücreler skor ≥ 95 alır; tutmuyorsa ve ikinci okuma toplamı tutturuyorsa değer **otomatik düzeltilir** |
+| Toplam kontrolü | "Toplam…" ve BÜYÜK HARFLİ ara toplam satırları (BRÜT KÂR, DÖNEM KÂRI…) ile "Toplam" başlıklı sütunlar (ör. TP + YP = Toplam) doğrulanır. Kalem kodlu tablolarda (bilanço, nazım hesaplar) üst kalem alt kalemlerinin toplamıyla karşılaştırılır (`1.1 = 1.1.1 + 1.1.2 + 1.1.3 − 1.1.4`, "(-)" işaretli kalemler çıkarılır). Etiketteki formüller de kullanılır: `(I+II+III)`, `(A+B)`. Tutan hücreler skor ≥ 95 alır; tutmuyorsa ve ikinci okuma toplamı tutturuyorsa değer **otomatik düzeltilir** |
 | Türkçe yazım | Etiketlerde `techizat`→`teçhizat`, `FAALIYET`→`FAALİYET` gibi kesin düzeltmeler; belirsizlerde öneri (`Demirbaglar` → öneri `Demirbaşlar`) |
 
 Seviyeler: **yüksek ≥ 90**, **orta 70-90**, **düşük < 70**.
@@ -158,6 +158,8 @@ python -m pdf2table rapor.pdf --engine auto         # dijital PDF'te metin katma
 | `--min-rows 3` | Çizgisiz tablo sayılması için en az satır |
 | `--tessdata DIR` | Farklı Tesseract model klasörü (`PDF2TABLE_TESSDATA` ortam değişkeni de olur) |
 | `--debug` | `debug/sayfa_XXX.jpg`: tespit edilen tablolar sayfa üzerinde çizili |
+| `--html` / `--no-html` | Doğruluk kıyas sayfasını (`rapor_kiyas.html`) üretir / üretmez. Varsayılan kapalı; `--gt` verilirse açık |
+| `--gt GT.json` | Gerçek değerler: kıyas sayfasında her hücre beklenen değerle karşılaştırılır (tek PDF ile) |
 | `--no-refine`, `--no-merge-header`, `--no-deskew` | İlgili adımları kapatır |
 
 Python'dan:
@@ -182,8 +184,32 @@ cikti/
 ├── csv/s002_t01.csv      # ; ayraçlı, UTF-8 BOM (Excel Türkçe karakterleri doğru açar)
 ├── rapor_guven_raporu.csv
 ├── supheli_hucreler/     # güven raporundaki hücrelerin görüntüleri
+├── rapor_kiyas.html      # --html ile: doğruluk kıyas sayfası (tek dosya, görüntüler gömülü)
 └── debug/sayfa_002.jpg   # --debug ile
 ```
+
+### Kıyas sayfası (HTML)
+
+`--html` ile çıktı klasörüne tek dosyalık bir `rapor_kiyas.html` yazılır. Dosya tarayıcıda açılır ve
+görüntüler içine gömülü olduğundan başkasına da gönderilebilir. Her tablonun taranmış görüntüsü ile okunan
+hücreler yan yana durur. Bir hücrenin üzerine gelince görüntüde yeri işaretlenir ve skoru, ham OCR, ikinci okuma
+ve notlar altta görünür. Eşik altı (şüpheli) hücreler sarı çerçeveli, otomatik düzeltilenler mavi kenarlıdır.
+Toplam kontrolleri de listelenir.
+
+`--gt` ile gerçek değerler verilirse sayfa doğruluğu da ölçer. Üstte hücre doğruluğu, tablo tespiti ve hatalı
+hücrelerin ne kadarının güven raporuna düştüğü yer alır. Hatalı hücreler kırmızıdır ve beklenen değeri gösterir.
+Her tablonun altında "raporda mı?" sütunlu bir hata listesi bulunur. Ölçüler `tests/evaluate.py` ile aynıdır.
+
+```powershell
+python -m pdf2table rapor.pdf -o cikti --html                         # yalnız güven skorlarıyla
+python -m pdf2table rapor.pdf -o cikti --gt rapor_gt.json             # GT ile kıyas (--html'i açar)
+python -m pdf2table.compare cikti
+apor_tablolar.json --gt rapor_gt.json   # var olan çıktıdan, OCR'ı yeniden çalıştırmadan
+```
+
+GT biçimi `samples/ornek_denetim_raporu_gt.json` ile aynıdır: `[{"page": 2, "type": "borderless", "cells":
+[[başlık...], [satır...], ...]}]`. İlk satır başlıktır ve puanlanmaz. Gövde satırları ilk sütundaki etikete göre
+eşleştirilir.
 
 ## Test ve doğruluk
 
@@ -217,4 +243,6 @@ Hız: 4 çekirdekte sayfa başına ~2 sn (OCR), metin katmanıyla ~0,2 sn.
   PDF'lerde `--engine auto` en güvenilir sonucu verir.
 * Çok küçük puntolu taramalarda `--dpi 400` deneyin.
 * Sayfalara bölünmüş (devam eden) tablolar ayrı tablolar olarak çıkar.
+* Birden çok sütunu kapsayan üst başlıklar ('Sınırlı Denetimden Geçmiş / CARİ DÖNEM' → TP, YP, Toplam) yalnız
+  ortalandıkları sütuna yazılır, birleşik hücre olarak çıkmaz. Değerlerin yerini etkilemez.
 * Yatay (landscape) döndürülmüş sayfalar için otomatik 90° döndürme henüz yok.

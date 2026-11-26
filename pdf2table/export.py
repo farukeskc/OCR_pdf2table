@@ -70,6 +70,11 @@ def write_outputs(pdf_path: str, out: Path, results, opts) -> None:
         "confidence_report": [{k: v for k, v in r.items() if not k.startswith("_")} for r in report],
     }
     (out / f"{stem}_tablolar.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    if opts.html:
+        from .compare import write_html
+        gt = json.loads(Path(opts.gt_path).read_text(encoding="utf-8")) if opts.gt_path else None
+        write_html(meta, out / f"{stem}_kiyas.html", out, gt=gt,
+                   gt_name=Path(opts.gt_path).name if opts.gt_path else None, threshold=opts.report_threshold)
 
 
 def _header_text(t, col: int) -> str:

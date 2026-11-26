@@ -1,13 +1,15 @@
 """Tablo görüntüsü + kelimelerden satır/sütun ızgarasının çıkarılması."""
 from __future__ import annotations
 
+import re
+
 import numpy as np
 
 from .detect import _count_long_lines
 from .imaging import LineMasks
 from .layout import group_lines, median_height
 from .models import Cell, Line, Word
-from .numbers import clean_cell_text, clean_numeric_text, looks_numeric
+from .numbers import clean_cell_text, clean_numeric_text, is_dash, looks_numeric
 
 
 # --------------------------------------------------------------------------- sütunlar
@@ -53,6 +55,43 @@ def column_separators(lines: list[Line], width: int, hmed: float, min_gap_factor
     return seps
 
 
+def gap_columns(lines: list[Line], seps: list[float], hmed: float) -> list[float]:
+    """Seyrek dolu ara sütunları ayırır (ör. yalnız birkaç kalemde dolu 'Dipnot' sütunu: '(5.III.a)').
+
+    Ayraçlar satırların çoğunda boş kalan şeritlerden bulunduğu için böyle bir sütun komşu sütunlar arasındaki
+    boşlukta kalır ve kelimeleri örtüşmeye göre yanlışlıkla bir komşuya (çoğu zaman tutar sütununa) düşer.
+    İki komşu sütunun kelimelerine değmeyen ve en az iki satırda geçen kelimeler kendi sütunlarını oluşturur.
+    """
+    if not seps:
+        return seps
+    bounds = [-1e9] + seps + [1e9]
+    cols: list[list[Word]] = [[] for _ in range(len(bounds) - 1)]
+    attached: set[int] = set()  # soldaki kelimeye kelime aralığıyla bitişik: o öbeğin devamı ('... itibarıyla bakiyeler')
+    for ln in lines:
+        for i, w in enumerate(ln.words):
+            cols[_assign_col(w, seps)].append(w)
+            if i and w.x0 - ln.words[i - 1].x1 <= 1.2 * hmed:
+                attached.add(id(w))
+    out = list(seps)
+    for k, s in enumerate(seps):
+        left = [w for w in cols[k] if w.x1 <= s]
+        right = [w for w in cols[k + 1] if w.x0 >= s]
+        if not left or not right:
+            continue
+        # komşu sütunların gövdesi: kelimelerin çoğunun kapladığı aralık (uç değerler hariç)
+        l_edge = float(np.percentile([w.x1 for w in left], 80))
+        r_edge = float(np.percentile([w.x0 for w in right], 20))
+        mids = [w for w in cols[k] + cols[k + 1] if w.x0 > l_edge + 0.3 * hmed and w.x1 < r_edge - 0.3 * hmed
+                and id(w) not in attached]
+        rows = {round(w.cy / max(1.0, hmed)) for w in mids}
+        if len(mids) < 2 or len(rows) < 2:
+            continue
+        a, b = min(w.x0 for w in mids), max(w.x1 for w in mids)
+        out.remove(s)
+        out += [(l_edge + a) / 2, (b + r_edge) / 2]
+    return sorted(out)
+
+
 def _assign_col(w: Word, seps: list[float]) -> int:
     """Kelimeyi en çok örtüştüğü sütuna atar."""
     bounds = [-1e9] + seps + [1e9]
@@ -91,7 +130,7 @@ def build_borderless(words: list[Word], width: int, merge_header: bool = True,
         return [], 0, 0
     hmed = median_height(words)
     lines = group_lines(words)
-    seps = column_separators(lines, width, hmed)
+    seps = gap_columns(lines, column_separators(lines, width, hmed), hmed)
     ncol = len(seps) + 1
     grid: Grid = []
     for i, ln in enumerate(lines):
@@ -167,22 +206,130 @@ def _merge_header_rows(grid: Grid) -> Grid:
     return [head] + grid[k:]
 
 
-def _merge_wrapped_labels(grid: Grid) -> Grid:
-    """İki satıra taşmış etiketleri birleştirir: yalnız etiket içeren satır + küçük harfle başlayan devam satırı."""
-    out: Grid = []
-    i = 0
-    while i < len(grid):
-        row = grid[i]
-        only_label = row[0].text.strip() and not any(c.text.strip() for c in row[1:])
-        if only_label and i + 1 < len(grid):
-            nxt = grid[i + 1][0].text.strip()
-            if nxt and nxt[0].islower():
-                grid[i + 1] = [_merge_cells(row[0], grid[i + 1][0])] + list(grid[i + 1][1:])
-                i += 1
-                continue
-        out.append(row)
-        i += 1
+_CODE_RE = re.compile(r"^(?:[IVXLC]+|\d{1,3})(?:\.\d{1,3})*\.?$|^[a-zçğıöşü]\)$|^\(\d{1,2}\)$")
+_CONNECTORS = {"ve", "veya", "ile", "ya", "da", "de", "ait", "olan", "için", "göre", "dair", "ilişkin", "bağlı",
+               "kar", "kâr", "zarar", "diğer", "the", "and", "of", "or", "&"}
+
+
+def _value_columns(grid: Grid) -> list[int]:
+    """Dolu hücrelerinin çoğu sayı ya da tire olan sütunlar (en az iki gerçek sayı içeren)."""
+    out = []
+    for j in range(1, len(grid[0])):
+        vals = [r[j].text.strip() for r in grid if r[j].text.strip()]
+        nums = [v for v in vals if looks_numeric(v)]
+        if sum(any(ch.isdigit() for ch in v) for v in nums) >= 2 and len(nums) >= 0.6 * len(vals):
+            out.append(j)
     return out
+
+
+def _merge_rows(a: list[Cell], b: list[Cell]) -> list[Cell]:
+    """Üst satırın metnini alt satırın önüne ekler; sonuç alt satırın yerini alır."""
+    return [_merge_cells(x, y) if x.text.strip() else y for x, y in zip(a, b)]
+
+
+def _merge_wrapped_labels(grid: Grid) -> Grid:
+    """Birden çok satıra taşmış etiketleri tek satırda toplar.
+
+    Finansal tablolarda uzun etiket alt satıra kayar; değerler etiketin son satırında (ör. '... Yansıtılan
+    Finansal' / '1.2 Varlıklar  13.735.481'), ilk satırında (devam satırı küçük harfle başlar) ya da iki satırın
+    ortasında durabilir. Yalnız etiket içeren bir satırın, kendinden sonraki satırla birleşmesi için ya etiket
+    sütununu sonuna kadar doldurmuş olması (satır sonuna gelip kaydığı için), ya bağlaçla bitmesi ya da sonraki
+    satırın küçük harfle başlaması / etiketinin boş olması gerekir. 'VARLIKLAR' gibi kısa ara başlıklar böylece
+    korunur.
+    """
+    if len(grid) < 2:
+        return grid
+    vcols = _value_columns(grid)
+    first_val = min(vcols) if vcols else len(grid[0])
+    lab = list(range(min(first_val, len(grid[0]))))
+    if not lab:
+        return grid
+    hs = [c.bbox[3] - c.bbox[1] for r in grid for c in r if c.text.strip() and c.bbox]
+    h = float(np.median(hs)) if hs else 20.0
+    ext = {}
+    for j in lab:
+        xs = [r[j].bbox[2] for r in grid if r[j].text.strip() and r[j].bbox]
+        if xs:
+            ext[j] = float(np.percentile(xs, 95))
+
+    def texts(row, cols):
+        return [row[j].text.strip() for j in cols if row[j].text.strip()]
+
+    def label_only(row):
+        return bool(texts(row, lab)) and not texts(row, range(first_val, len(row)))
+
+    def code(row):
+        return any(_CODE_RE.match(t) for t in texts(row, lab[:1])) if len(lab) > 1 else False
+
+    def label_text(row):
+        ts = [t for t in texts(row, lab) if not _CODE_RE.match(t)]
+        return " ".join(ts)
+
+    def full(row):
+        js = [j for j in lab if row[j].text.strip() and row[j].bbox and j in ext]
+        return bool(js) and row[js[-1]].bbox[2] >= ext[js[-1]] - 2 * h
+
+    def ends_open(row):
+        t = label_text(row)
+        last = t.split()[-1].lower() if t.split() else ""
+        return last in _CONNECTORS or t.endswith((",", "-", "/", "("))
+
+    def starts_lower(row):
+        t = label_text(row)
+        return bool(t) and t[0].islower()
+
+    def adjacent(a, b):
+        ya = max((c.bbox[3] for c in a if c.text.strip() and c.bbox), default=None)
+        yb = min((c.bbox[1] for c in b if c.text.strip() and c.bbox), default=None)
+        return ya is None or yb is None or yb - ya <= 1.2 * h
+
+    def label_x0(row):
+        xs = [row[j].bbox[0] for j in lab if row[j].text.strip() and row[j].bbox and not _CODE_RE.match(row[j].text.strip())]
+        return min(xs) if xs else None
+
+    lx = [x for r in grid if (x := label_x0(r)) is not None]
+    min_x0 = min(lx) if lx else 0.0
+
+    def indented_pair(a, b):
+        """Kalemler girintili, ara başlıklar ('Varlıklar') sola dayalıysa: girintili, değersiz bir satır
+        hemen altındaki aynı girintideki kalemin ilk satırıdır."""
+        xa, xb = label_x0(a), label_x0(b)
+        return xa is not None and xb is not None and xa > min_x0 + 0.5 * h and abs(xa - xb) <= 0.5 * h
+
+    def dash_only_values(row):
+        vals = texts(row, range(first_val, len(row)))
+        return bool(vals) and all(is_dash(v) for v in vals)
+
+    def complementary(a, b):
+        """Etiketi iki satıra bölünmüş, değerleri satırlara dağılmış kalem: üstte yalnız '--', altta diğer değerler."""
+        if not (dash_only_values(a) and (starts_lower(b) or not label_text(b))):
+            return False
+        return not any(a[j].text.strip() and b[j].text.strip() for j in range(first_val, len(a)))
+
+    # 1) üstteki parça alttaki satıra: değerler etiketin son satırında
+    out: Grid = []
+    for row in grid:
+        if out and adjacent(out[-1], row) and not (code(out[-1]) and code(row)) and (
+                (label_only(out[-1]) and (label_only(row) or texts(row, range(first_val, len(row)))) and (
+                    full(out[-1]) or ends_open(out[-1]) or starts_lower(row) or not label_text(row)
+                    or (texts(row, range(first_val, len(row))) and indented_pair(out[-1], row))))
+                or complementary(out[-1], row)):
+            row = _merge_rows(out.pop(), row)
+        out.append(row)
+    # 2) alttaki devam parçası üstteki satıra: küçük harfle başlayan / bağlaçla açık kalan etiket
+    res: Grid = []
+    for row in out:
+        if res and label_only(row) and not code(row) and adjacent(res[-1], row) and label_text(res[-1]) and (
+                starts_lower(row) or ends_open(res[-1])):
+            prev = res[-1]
+            j = max(j for j in lab if row[j].text.strip())
+            prev[j] = _merge_cells(prev[j], row[j]) if prev[j].text.strip() else row[j]
+            for k in lab:
+                if k != j and row[k].text.strip():
+                    prev[k] = _merge_cells(prev[k], row[k])
+            continue
+        res.append(row)
+    return res
 
 
 # --------------------------------------------------------------------------- çizgili

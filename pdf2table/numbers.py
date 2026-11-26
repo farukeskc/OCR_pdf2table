@@ -8,14 +8,20 @@ import re
 
 _OCR_FIX = str.maketrans({"O": "0", "o": "0", "l": "1", "I": "1", "|": "1", "S": "5", "B": "8", "—": "-", "–": "-"})
 _NUM_RE = re.compile(r"^\(?-?\d{1,3}(?:[.\s]\d{3})*(?:,\d+)?\)?%?$|^\(?-?\d+(?:[,.]\d+)?\)?%?$")
-_DASH = {"-", "—", "–", "--"}
+_DASH_CHARS = set("-—–")
+
+
+def is_dash(text: str) -> bool:
+    """Sıfır/boş anlamındaki tire hücresi: '-', '—', '--', '---' ..."""
+    t = text.strip().replace(" ", "")
+    return bool(t) and len(t) <= 4 and all(ch in _DASH_CHARS for ch in t)
 
 
 def looks_numeric(text: str) -> bool:
     t = text.strip().replace(" ", "")
     if not t:
         return False
-    if t in _DASH:
+    if is_dash(t):
         return True
     digits = sum(ch.isdigit() for ch in t)
     return digits >= max(1, int(len(t) * 0.6))
@@ -37,7 +43,7 @@ def clean_numeric_text(text: str) -> str:
 def parse_number(text: str) -> float | int | None:
     """Metni sayıya çevirir; sayı değilse None döner."""
     t = clean_numeric_text(text)
-    if not t or t in _DASH:
+    if not t or is_dash(t):
         return None
     if not _NUM_RE.match(t):
         return None

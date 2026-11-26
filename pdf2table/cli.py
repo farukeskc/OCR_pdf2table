@@ -2,10 +2,12 @@
 
 Örnek:
     python -m pdf2table rapor.pdf -o cikti/ --debug
+    python -m pdf2table rapor.pdf -o cikti/ --html            # doğruluk kıyas sayfası da üret
 """
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 import time
@@ -47,16 +49,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-spellcheck", action="store_true", help="Etiketlerde Türkçe karakter düzeltmesini kapat")
     ap.add_argument("--report-threshold", type=float, default=90.0,
                     help="Güven raporuna girecek hücreler için skor eşiği (vars. 90)")
+    ap.add_argument("--html", action=argparse.BooleanOptionalAction, default=None,
+                    help="Doğruluk kıyas sayfasını (<ad>_kiyas.html) üret / üretme (--no-html). "
+                         "Vars. kapalı; --gt verilirse açık")
+    ap.add_argument("--gt", help="Gerçek değerler (GT) JSON dosyası: kıyas sayfasında her hücre bununla karşılaştırılır")
     ap.add_argument("--debug", action="store_true", help="Tespit edilen tabloları sayfa üzerinde çiz")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
+    html = a.html if a.html is not None else bool(a.gt)
+    if a.gt:
+        if len(a.pdf) > 1:
+            ap.error("--gt tek bir PDF ile kullanılabilir")
+        try:
+            json.loads(Path(a.gt).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:  # uzun OCR'dan sonra değil, baştan hata ver
+            ap.error(f"--gt dosyası okunamadı: {e}")
 
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(levelname)s %(message)s")
     opts = ExtractOptions(dpi=a.dpi, lang=a.lang, engine=a.engine, pages=parse_pages(a.pages),
                           deskew=not a.no_deskew, min_rows=a.min_rows, refine_numbers=not a.no_refine,
                           merge_header=not a.no_merge_header, workers=a.workers, debug=a.debug,
                           tessdata_dir=a.tessdata, verify=not a.no_verify, spellcheck=not a.no_spellcheck,
-                          report_threshold=a.report_threshold)
+                          report_threshold=a.report_threshold, html=html, gt_path=a.gt)
     rc = 0
     for pdf in a.pdf:
         p = Path(pdf)
@@ -73,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{p.name} işleniyor...")
         tables = extract_tables(p, out, opts, progress=prog)
         print(f"{p.name}: {len(tables)} tablo, {time.time() - t0:.1f} sn -> {out}/")
+        if html:
+            print(f"Kıyas sayfası: {out / (p.stem + '_kiyas.html')}")
     return rc
 
 

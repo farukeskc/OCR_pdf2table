@@ -44,6 +44,8 @@ class ExtractOptions:
     verify: bool = True  # her hücreyi ikinci kez bağımsız oku (güven skoru için)
     report_threshold: float = 90.0  # bu skorun altındaki hücreler güven raporuna girer
     spellcheck: bool = True  # etiketlerde Türkçe karakter düzeltmesi / yazım önerisi
+    html: bool = False  # doğruluk kıyas sayfası (<ad>_kiyas.html) üret
+    gt_path: str | None = None  # kıyas sayfası için gerçek değerler (GT) JSON dosyası
 
 
 @dataclass
