@@ -43,6 +43,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-deskew", action="store_true")
     ap.add_argument("--no-refine", action="store_true", help="Sayıların ikinci kez okunmasını kapat")
     ap.add_argument("--no-merge-header", action="store_true")
+    ap.add_argument("--no-verify", action="store_true", help="Hücrelerin ikinci (bağımsız) okumasını kapat (daha hızlı)")
+    ap.add_argument("--no-spellcheck", action="store_true", help="Etiketlerde Türkçe karakter düzeltmesini kapat")
+    ap.add_argument("--report-threshold", type=float, default=90.0,
+                    help="Güven raporuna girecek hücreler için skor eşiği (vars. 90)")
     ap.add_argument("--debug", action="store_true", help="Tespit edilen tabloları sayfa üzerinde çiz")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
@@ -51,7 +55,8 @@ def main(argv: list[str] | None = None) -> int:
     opts = ExtractOptions(dpi=a.dpi, lang=a.lang, engine=a.engine, pages=parse_pages(a.pages),
                           deskew=not a.no_deskew, min_rows=a.min_rows, refine_numbers=not a.no_refine,
                           merge_header=not a.no_merge_header, workers=a.workers, debug=a.debug,
-                          tessdata_dir=a.tessdata)
+                          tessdata_dir=a.tessdata, verify=not a.no_verify, spellcheck=not a.no_spellcheck,
+                          report_threshold=a.report_threshold)
     rc = 0
     for pdf in a.pdf:
         p = Path(pdf)

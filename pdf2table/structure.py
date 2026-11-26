@@ -7,7 +7,7 @@ from .detect import _count_long_lines
 from .imaging import LineMasks
 from .layout import group_lines, median_height
 from .models import Cell, Line, Word
-from .numbers import clean_cell_text, looks_numeric
+from .numbers import clean_cell_text, clean_numeric_text, looks_numeric
 
 
 # --------------------------------------------------------------------------- sütunlar
@@ -65,45 +65,81 @@ def _assign_col(w: Word, seps: list[float]) -> int:
 
 
 # --------------------------------------------------------------------------- çizgisiz
+Grid = list[list[Cell]]
+
+
+def _union(a: tuple | None, b: tuple | None):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
+def _merge_cells(a: Cell, b: Cell) -> Cell:
+    """İki hücreyi (ör. çok satırlı başlık) metin, kutu ve güven açısından birleştirir."""
+    text = " ".join(t for t in (a.text.strip(), b.text.strip()) if t)
+    confs = [c for c in (a.conf, b.conf) if c is not None]
+    mins = [c for c in (a.min_conf, b.min_conf) if c is not None]
+    return Cell(a.row, a.col, text, conf=(sum(confs) / len(confs)) if confs else None,
+                min_conf=min(mins) if mins else None, bbox=_union(a.bbox, b.bbox))
+
+
 def build_borderless(words: list[Word], width: int, merge_header: bool = True,
-                     merge_wrapped: bool = True) -> tuple[list[list[str]], list[list[float]]]:
+                     merge_wrapped: bool = True) -> tuple[list[Cell], int, int]:
     if not words:
-        return [], []
+        return [], 0, 0
     hmed = median_height(words)
     lines = group_lines(words)
     seps = column_separators(lines, width, hmed)
     ncol = len(seps) + 1
-    grid: list[list[list[Word]]] = []
-    for ln in lines:
+    grid: Grid = []
+    for i, ln in enumerate(lines):
         row: list[list[Word]] = [[] for _ in range(ncol)]
         for w in ln.words:
             row[_assign_col(w, seps)].append(w)
-        grid.append(row)
-    texts = [[clean_cell_text(" ".join(w.text for w in cell)) for cell in row] for row in grid]
-    confs = [[float(np.mean([w.conf for w in cell])) if cell else -1.0 for cell in row] for row in grid]
-    texts, confs = _postprocess(texts, confs, merge_header, merge_wrapped)
-    return texts, confs
+        grid.append([Cell.from_words(i, j, ws, clean_cell_text(" ".join(w.text for w in ws)))
+                     for j, ws in enumerate(row)])
+    grid = _postprocess(grid, merge_header, merge_wrapped)
+    return _flatten(grid)
 
 
-def _postprocess(texts, confs, merge_header, merge_wrapped):
-    texts, confs = _drop_empty(texts, confs)
-    if not texts:
-        return texts, confs
+def _flatten(grid: Grid) -> tuple[list[Cell], int, int]:
+    out = []
+    for i, row in enumerate(grid):
+        for j, c in enumerate(row):
+            c.row, c.col = i, j
+            out.append(c)
+    return out, len(grid), (len(grid[0]) if grid else 0)
+
+
+def _postprocess(grid: Grid, merge_header: bool, merge_wrapped: bool) -> Grid:
+    grid = _drop_empty(grid)
+    if not grid:
+        return grid
     if merge_header:
-        texts, confs = _merge_header_rows(texts, confs)
+        grid = _merge_header_rows(grid)
     if merge_wrapped:
-        texts, confs = _merge_wrapped_labels(texts, confs)
-    return texts, confs
+        grid = _merge_wrapped_labels(grid)
+    return grid
 
 
-def _drop_empty(texts, confs):
-    keep_rows = [i for i, r in enumerate(texts) if any(c.strip() for c in r)]
-    texts = [texts[i] for i in keep_rows]
-    confs = [confs[i] for i in keep_rows]
-    if not texts:
-        return [], []
-    keep_cols = [j for j in range(len(texts[0])) if any(r[j].strip() for r in texts)]
-    return [[r[j] for j in keep_cols] for r in texts], [[r[j] for j in keep_cols] for r in confs]
+def _is_junk(t: str) -> bool:
+    t = t.strip()
+    return bool(t) and len(t) <= 2 and not any(ch.isalnum() for ch in t) and t not in ("-", "%")
+
+
+def _drop_empty(grid: Grid) -> Grid:
+    grid = [r for r in grid if any(c.text.strip() for c in r)]
+    if not grid:
+        return []
+    keep = []
+    for j in range(len(grid[0])):
+        vals = [r[j].text.strip() for r in grid if r[j].text.strip()]
+        # boş sütunlar ve yalnızca tek bir gürültü işareti ('—', '|') içeren sütunlar atılır
+        if vals and not (len(vals) == 1 and _is_junk(vals[0])):
+            keep.append(j)
+    return [[r[j] for j in keep] for r in grid]
 
 
 def _is_data_row(row: list[str]) -> bool:
@@ -115,40 +151,38 @@ def _is_year_like(c: str) -> bool:
     return len(t) == 4 and t.isdigit() and 1900 <= int(t) <= 2100
 
 
-def _merge_header_rows(texts, confs):
+def _merge_header_rows(grid: Grid) -> Grid:
     """Tablonun başındaki ilk sütunu boş başlık satırlarını tek başlık satırında birleştirir.
 
     Örn. 'Bağımsız / denetimden / geçmiş / 31 Aralık 2023' -> 'Bağımsız denetimden geçmiş 31 Aralık 2023'
     """
     k = 0
-    while k < len(texts) and not texts[k][0].strip() and not _is_data_row(texts[k]):
+    while k < len(grid) and not grid[k][0].text.strip() and not _is_data_row([c.text for c in grid[k]]):
         k += 1
     if k < 2:
-        return texts, confs
-    head = [" ".join(t for t in (texts[i][j].strip() for i in range(k)) if t) for j in range(len(texts[0]))]
-    hc = [max(confs[i][j] for i in range(k)) for j in range(len(texts[0]))]
-    return [head] + texts[k:], [hc] + confs[k:]
+        return grid
+    head = list(grid[0])
+    for i in range(1, k):
+        head = [_merge_cells(a, b) for a, b in zip(head, grid[i])]
+    return [head] + grid[k:]
 
 
-def _merge_wrapped_labels(texts, confs):
+def _merge_wrapped_labels(grid: Grid) -> Grid:
     """İki satıra taşmış etiketleri birleştirir: yalnız etiket içeren satır + küçük harfle başlayan devam satırı."""
-    out_t, out_c = [], []
+    out: Grid = []
     i = 0
-    while i < len(texts):
-        row = texts[i]
-        only_label = row[0].strip() and not any(c.strip() for c in row[1:])
-        if only_label and i + 1 < len(texts):
-            nxt = texts[i + 1][0].strip()
+    while i < len(grid):
+        row = grid[i]
+        only_label = row[0].text.strip() and not any(c.text.strip() for c in row[1:])
+        if only_label and i + 1 < len(grid):
+            nxt = grid[i + 1][0].text.strip()
             if nxt and nxt[0].islower():
-                merged = list(texts[i + 1])
-                merged[0] = row[0].strip() + " " + nxt
-                texts[i + 1] = merged
+                grid[i + 1] = [_merge_cells(row[0], grid[i + 1][0])] + list(grid[i + 1][1:])
                 i += 1
                 continue
-        out_t.append(row)
-        out_c.append(confs[i])
+        out.append(row)
         i += 1
-    return out_t, out_c
+    return out
 
 
 # --------------------------------------------------------------------------- çizgili
@@ -229,10 +263,14 @@ def build_bordered(words: list[Word], masks: LineMasks, size: tuple[int, int],
         rect = (max(rs) - r0 + 1) * (max(cs) - c0 + 1) == len(members)
         if not rect:  # dikdörtgen değilse birleştirmeyi yok say
             for m in members:
-                cells[m] = Cell(m // nc, m % nc, "")
+                r_, c_ = m // nc, m % nc
+                cells[m] = Cell(r_, c_, "", bbox=(int(col_bounds[c_]), int(row_bounds[r_]),
+                                                 int(col_bounds[c_ + 1]), int(row_bounds[r_ + 1])))
                 owner[m] = m
             continue
         cells[root] = Cell(r0, c0, "", row_span=max(rs) - r0 + 1, col_span=max(cs) - c0 + 1)
+        cells[root].bbox = (int(col_bounds[c0]), int(row_bounds[r0]),
+                            int(col_bounds[max(cs) + 1]), int(row_bounds[max(rs) + 1]))
         for m in members:
             owner[m] = root
 
@@ -247,6 +285,7 @@ def build_bordered(words: list[Word], masks: LineMasks, size: tuple[int, int],
         sub = group_lines(ws)
         cells[key].text = clean_cell_text(" ".join(ln.text for ln in sub))
         cells[key].conf = float(np.mean([x.conf for x in ws]))
+        cells[key].min_conf = float(min(x.conf for x in ws))
 
     # Hücre bazlı ikinci okuma: güveni düşük ya da çok kısa (ör. 'TL', '%') tek satırlık hücreler
     if cell_ocr is not None:
@@ -258,8 +297,9 @@ def build_bordered(words: list[Word], masks: LineMasks, size: tuple[int, int],
             box = (col_bounds[c.col], row_bounds[c.row], col_bounds[c.col + c.col_span], row_bounds[c.row + c.row_span])
             txt, conf = cell_ocr(box)
             txt = clean_cell_text(txt)
-            if txt and conf > c.conf:
-                c.text, c.conf = txt, conf
+            if txt and conf > c.conf and txt != c.text:
+                c.flags.append(f"hücre tekrar okundu: {c.text!r}→{txt!r}")
+                c.text, c.conf, c.min_conf = txt, conf, conf
 
     result = sorted(cells.values(), key=lambda c: (c.row, c.col))
     return _cells_postprocess(result, nr, nc, merge_header, merge_wrapped, keep_spans=use_rule_rows and use_rule_cols)
@@ -269,18 +309,11 @@ def _cells_postprocess(cells, nr, nc, merge_header, merge_wrapped, keep_spans):
     if keep_spans and any(c.row_span > 1 or c.col_span > 1 for c in cells):
         # Birleşik hücre varsa satır birleştirme yapmadan, yalnız boş satır/sütunları at
         return _drop_empty_cells(cells, nr, nc)
-    texts = [["" for _ in range(nc)] for _ in range(nr)]
-    confs = [[-1.0 for _ in range(nc)] for _ in range(nr)]
+    grid: Grid = [[Cell(r, c, "") for c in range(nc)] for r in range(nr)]
     for c in cells:
-        texts[c.row][c.col] = c.text
-        confs[c.row][c.col] = c.conf if c.conf is not None else -1.0
-    if keep_spans:
-        texts, confs = _drop_empty(texts, confs)
-    else:
-        texts, confs = _postprocess(texts, confs, merge_header, merge_wrapped)
-    out = [Cell(i, j, t, conf=None if confs[i][j] < 0 else confs[i][j])
-           for i, row in enumerate(texts) for j, t in enumerate(row)]
-    return out, len(texts), len(texts[0]) if texts else 0
+        grid[c.row][c.col] = c
+    grid = _drop_empty(grid) if keep_spans else _postprocess(grid, merge_header, merge_wrapped)
+    return _flatten(grid)
 
 
 def _drop_empty_cells(cells, nr, nc):
@@ -294,7 +327,8 @@ def _drop_empty_cells(cells, nr, nc):
         cc = [cmap[k] for k in range(c.col, c.col + c.col_span) if k in cmap]
         if not rr or not cc:
             continue
-        out.append(Cell(rr[0], cc[0], c.text, row_span=len(rr), col_span=len(cc), conf=c.conf))
+        c.row, c.col, c.row_span, c.col_span = rr[0], cc[0], len(rr), len(cc)
+        out.append(c)
     return out, len(used_r), len(used_c)
 
 

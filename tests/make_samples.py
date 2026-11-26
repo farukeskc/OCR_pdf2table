@@ -280,7 +280,7 @@ def build_pdf(path: Path):
     return gts
 
 
-def scan(src: Path, dst: Path, dpi=200):
+def scan(src: Path, dst: Path, dpi=200, noise=9.0, blur=0.5):
     """PDF'i 'taranmış' hale getirir: raster + eğim + gürültü + bulanıklık."""
     pdf = pdfium.PdfDocument(str(src))
     imgs = []
@@ -289,8 +289,8 @@ def scan(src: Path, dst: Path, dpi=200):
         angle = rng.uniform(-0.8, 0.8)
         img = img.rotate(angle, resample=Image.BICUBIC, expand=False, fillcolor=255)
         arr = np.asarray(img).astype(np.float32)
-        arr = arr * 0.92 + 12 + np.random.default_rng(i).normal(0, 9, arr.shape)
-        img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.5))
+        arr = arr * 0.92 + 12 + np.random.default_rng(i).normal(0, noise, arr.shape)
+        img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(blur))
         imgs.append(img.convert("RGB"))
     imgs[0].save(dst, save_all=True, append_images=imgs[1:], resolution=dpi)
 
@@ -300,5 +300,7 @@ if __name__ == "__main__":
     digital = OUT / "ornek_denetim_raporu_dijital.pdf"
     gts = build_pdf(digital)
     scan(digital, OUT / "ornek_denetim_raporu_taranmis.pdf")
+    # Zor senaryo: düşük çözünürlük + yoğun gürültü (OCR hatası üretmek ve güven skorunu sınamak için)
+    scan(digital, OUT / "ornek_denetim_raporu_kotu_tarama.pdf", dpi=120, noise=22.0, blur=0.9)
     (OUT / "ornek_denetim_raporu_gt.json").write_text(json.dumps(gts, ensure_ascii=False, indent=1), encoding="utf-8")
     print("ok", len(gts), "tablo")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ import cv2
 import numpy as np
 
 from . import imaging
+from .confidence import score_table, second_reading
 from .detect import detect_tables
 from .layout import clean_words
 from .models import Table, Word
@@ -39,6 +41,9 @@ class ExtractOptions:
     workers: int = 1
     debug: bool = False
     tessdata_dir: str | None = None  # ör. tessdata_best modellerinin klasörü
+    verify: bool = True  # her hücreyi ikinci kez bağımsız oku (güven skoru için)
+    report_threshold: float = 90.0  # bu skorun altındaki hücreler güven raporuna girer
+    spellcheck: bool = True  # etiketlerde Türkçe karakter düzeltmesi / yazım önerisi
 
 
 @dataclass
@@ -46,6 +51,7 @@ class PageResult:
     page: int
     tables: list[Table] = field(default_factory=list)
     crops: list[np.ndarray] = field(default_factory=list)
+    cell_crops: dict[str, np.ndarray] = field(default_factory=dict)  # şüpheli hücre görüntüleri
     debug: np.ndarray | None = None
     engine: str = "ocr"
     skew: float = 0.0
@@ -134,18 +140,25 @@ def process_page(pdf_path: str, page_no: int, opts: ExtractOptions) -> PageResul
             cells, nr, nc = build_bordered(twords, crop_masks, crop_gray.shape, opts.merge_header,
                                            opts.merge_wrapped, cell_ocr=cell_ocr, refine_conf=opts.refine_conf)
         else:
-            from .models import Cell
-            texts, confs = build_borderless(twords, crop_gray.shape[1], opts.merge_header, opts.merge_wrapped)
-            nr, nc = len(texts), (len(texts[0]) if texts else 0)
-            cells = [Cell(i, j, t, conf=None if confs[i][j] < 0 else confs[i][j])
-                     for i, row in enumerate(texts) for j, t in enumerate(row)]
+            cells, nr, nc = build_borderless(twords, crop_gray.shape[1], opts.merge_header, opts.merge_wrapped)
         if nr < 2 or nc < 2:
             log.info("Sayfa %d: aday bölge tabloya dönüştürülemedi (%dx%d), atlandı", page_no, nr, nc)
             continue
+        if engine == "ocr" and opts.verify:
+            second_reading(imaging.remove_lines(crop_gray, crop_masks), cells, opts.lang)
         cf = [c.conf for c in cells if c.conf is not None]
         t = Table(page=page_no, index=len(res.tables) + 1, kind=det.kind, bbox=(cx0, cy0, cx1, cy1),
                   bbox_pt=tuple(round(v / scale, 2) for v in (cx0, cy0, cx1, cy1)),
                   n_rows=nr, n_cols=nc, cells=cells, mean_conf=round(float(np.mean(cf)), 1) if cf else None)
+        score_table(t, spellcheck=opts.spellcheck and engine == "ocr")
+        for c in cells:  # hücre kutularını sayfa koordinatına taşı
+            if c.bbox is not None:
+                c.bbox = (c.bbox[0] + cx0, c.bbox[1] + cy0, c.bbox[2] + cx0, c.bbox[3] + cy0)
+            if c.score is not None and c.score < opts.report_threshold and c.bbox is not None:
+                p2 = 8
+                x0_, y0_, x1_, y1_ = c.bbox
+                res.cell_crops[f"{t.name}_r{c.row + 1}_c{c.col + 1}"] = \
+                    img[max(0, y0_ - p2):min(H, y1_ + p2), max(0, x0_ - p2):min(W, x1_ + p2)].copy()
         res.tables.append(t)
         res.crops.append(img[cy0:cy1, cx0:cx1].copy())
 
@@ -185,7 +198,7 @@ def extract_tables(pdf_path: str | Path, out_dir: str | Path | None = None,
 
     results: list[PageResult] = []
     if opts.workers > 1 and len(jobs) > 1:
-        with ProcessPoolExecutor(max_workers=opts.workers) as ex:
+        with ProcessPoolExecutor(max_workers=opts.workers, mp_context=multiprocessing.get_context("spawn")) as ex:
             for r in ex.map(_worker, jobs):
                 results.append(r)
                 if progress:

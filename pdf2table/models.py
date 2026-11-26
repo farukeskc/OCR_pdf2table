@@ -71,7 +71,24 @@ class Cell:
     text: str
     row_span: int = 1
     col_span: int = 1
-    conf: float | None = None
+    conf: float | None = None  # Tesseract kelime güvenlerinin ortalaması (0-100)
+    min_conf: float | None = None  # en düşük kelime güveni
+    bbox: tuple[int, int, int, int] | None = None  # hücre kutusu (önce tablo, sonra sayfa pikseli)
+    ocr_text: str | None = None  # düzeltmelerden önceki ham OCR metni
+    alt_text: str | None = None  # ikinci (bağımsız) okumanın sonucu
+    alt_conf: float | None = None
+    score: float | None = None  # bileşik güven skoru (0-100)
+    flags: list[str] = field(default_factory=list)  # skoru düşüren / yükselten nedenler
+
+    @staticmethod
+    def from_words(row: int, col: int, words: list["Word"], text: str | None = None) -> "Cell":
+        if not words:
+            return Cell(row, col, text or "")
+        return Cell(row, col, text if text is not None else " ".join(w.text for w in words),
+                    conf=float(sum(w.conf for w in words) / len(words)),
+                    min_conf=float(min(w.conf for w in words)),
+                    bbox=(int(min(w.x0 for w in words)), int(min(w.y0 for w in words)),
+                          int(max(w.x1 for w in words)), int(max(w.y1 for w in words))))
 
 
 @dataclass
@@ -86,10 +103,18 @@ class Table:
     cells: list[Cell] = field(default_factory=list)
     image_path: str | None = None
     mean_conf: float | None = None
+    score: float | None = None  # tablonun ortalama bileşik güven skoru
+    checks: list[dict] = field(default_factory=list)  # toplam (aritmetik) kontrolleri
 
     @property
     def name(self) -> str:
         return f"s{self.page:03d}_t{self.index:02d}"
+
+    def cell_at(self, r: int, c: int) -> "Cell | None":
+        for cell in self.cells:
+            if cell.row <= r < cell.row + cell.row_span and cell.col <= c < cell.col + cell.col_span:
+                return cell
+        return None
 
     def grid(self) -> list[list[str]]:
         g = [["" for _ in range(self.n_cols)] for _ in range(self.n_rows)]

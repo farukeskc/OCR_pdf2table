@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 
 _OCR_FIX = str.maketrans({"O": "0", "o": "0", "l": "1", "I": "1", "|": "1", "S": "5", "B": "8", "—": "-", "–": "-"})
-_NUM_RE = re.compile(r"^\(?-?\d{1,3}(?:[.\s]\d{3})*(?:,\d+)?\)?%?$|^\(?-?\d+(?:,\d+)?\)?%?$")
+_NUM_RE = re.compile(r"^\(?-?\d{1,3}(?:[.\s]\d{3})*(?:,\d+)?\)?%?$|^\(?-?\d+(?:[,.]\d+)?\)?%?$")
 _DASH = {"-", "—", "–", "--"}
 
 
@@ -43,6 +43,9 @@ def parse_number(text: str) -> float | int | None:
         return None
     neg = t.startswith("(") or t.startswith("-")
     t = t.strip("()%").lstrip("-").replace(" ", "")
+    if "," not in t and t.count(".") == 1 and len(t.split(".")[1]) != 3:
+        val_f = float(t)  # İngilizce ondalık: '2.1', '58.75' ('1.234' Türkçe binlik kabul edilir)
+        return -val_f if neg else val_f
     if "," in t:
         t = t.replace(".", "").replace(",", ".")
         val: float | int = float(t)
@@ -80,3 +83,17 @@ def needs_refine(text: str) -> bool:
     if looks_numeric(t):
         return True
     return 0 < len(t) <= 3 and any(ch.isdigit() for ch in t)
+
+
+def regroup_thousands(text: str) -> str | None:
+    """Binlik ayraçları bozuk tamsayıyı Türkçe biçimde yeniden gruplar: '5412.770' -> '5.412.770'."""
+    t = clean_numeric_text(text).replace(" ", "")
+    neg = t.startswith("(") and t.endswith(")")
+    core = t.strip("()")
+    if not core or "," in core or not re.fullmatch(r"[\d.]+", core):
+        return None
+    digits = core.replace(".", "")
+    if not digits.isdigit():
+        return None
+    grouped = f"{int(digits):,}".replace(",", ".")
+    return f"({grouped})" if neg else grouped

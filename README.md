@@ -26,6 +26,52 @@ PDF ──► sayfa görüntüsü (300 DPI, pdfium)
      ──► 4) ÇIKTI: Excel (her tablo ayrı sayfa + tablo görüntüsü yanında), CSV, JSON
 ```
 
+## Güven skoru ve güven raporu
+
+Tesseract'ın kendi güveni tek başına yanıltıcıdır: örneğin `2.1%` değeri `21%` olarak **%88 güvenle**
+okunabilir. Bu yüzden her hücre için birbirinden bağımsız sinyallerden **bileşik bir güven skoru (0-100)**
+hesaplanır:
+
+| Sinyal | Ne yapar |
+|---|---|
+| OCR güveni | Hücredeki kelimelerin en düşük Tesseract güveni (başlangıç değeri) |
+| İkinci okuma | Her hücre ayrı kırpılıp farklı ölçekte yeniden okunur; sayılar uyuşmazsa skor ≤ 45 |
+| Sütun biçimi | Sütundaki diğer değerlere uymayan biçim (ör. tek ondalıklı yüzdeler arasında `21%`) → skor ≤ 55; ikinci okuma sütuna uyuyorsa o kullanılır |
+| Toplam kontrolü | "Toplam…" ve BÜYÜK HARFLİ ara toplam satırları (BRÜT KÂR, DÖNEM KÂRI…) ile toplam sütunu doğrulanır. Tutan hücreler skor ≥ 95 alır; tutmuyorsa ve ikinci okuma toplamı tutturuyorsa değer **otomatik düzeltilir** |
+| Türkçe yazım | Etiketlerde `techizat`→`teçhizat`, `FAALIYET`→`FAALİYET` gibi kesin düzeltmeler; belirsizlerde öneri (`Demirbaglar` → öneri `Demirbaşlar`) |
+
+Seviyeler: **yüksek ≥ 90**, **orta 70-90**, **düşük < 70**.
+
+Çıktılar:
+
+* `*_tablolar.xlsx`
+  * **Güven Raporu** sayfası: skoru eşiğin altındaki ve otomatik düzeltilen tüm hücreler, en şüpheliden başlayarak.
+    Sütunlar: tablo, sayfa, satır/sütun, satır etiketi, sütun başlığı, çıktıdaki değer, ham OCR, alternatif okuma,
+    OCR güveni, güven skoru, seviye, nedenler ve **hücrenin kırpılmış görüntüsü**. Tablo adı ilgili hücreye bağlantıdır.
+  * **Toplam Kontrolleri** sayfası: her toplam kontrolü ve sonucu (tuttu / TUTMADI / belirsiz).
+  * Tablo sayfalarında hücreler renkli (kırmızı düşük, sarı orta, mavi otomatik düzeltilmiş) ve her birinde
+    nedenleri açıklayan **hücre yorumu** var. Özet sayfasında tablo başına ortalama skor ve düşük/orta sayıları bulunur.
+* `*_guven_raporu.csv`: aynı rapor, CSV olarak.
+* `*_tablolar.json`: her hücre için `conf`, `min_conf`, `score`, `flags`, `ocr_text`, `alt_text`, `bbox`, ayrıca
+  tablo başına `score`, `checks` ve kök düzeyde `confidence_report`.
+* `supheli_hucreler/`: rapordaki hücrelerin görüntüleri.
+
+Örnek (`2.1%` vakası) Güven Raporu satırı:
+
+| Tablo | Satır | Sütun | Sütun başlığı | Çıktıdaki değer | Düzeltildi | Ham OCR | OCR güveni | Skor | Nedenler |
+|---|---|---|---|---|---|---|---|---|---|
+| s001_t01 | 7 | 6 | Percent Fuel Savings / Eliminate Stops | 2.1% | evet | 21% | 88 | 75 (orta) | sütun biçimine uymuyor; ikinci okuma kullanıldı: '21%' → '2.1%' |
+
+Ölçüm (`tests/evaluate.py`, eşik 90):
+
+| Girdi | Hücre doğruluğu | Hatalı hücrelerin rapordaki oranı | Raporlanan hücre |
+|---|---|---|---|
+| Normal tarama (200 DPI) | %100 | – (hata yok) | 0 (yanlış alarm yok) |
+| Kötü tarama (120 DPI, yoğun gürültü) | %97,3 (**sayıların tamamı doğru**; 6 sayı otomatik düzeltildi) | 5/6 (kaçan: etiketteki `kârı`→`kan`) | 15 + 9 düzeltme |
+
+İlgili seçenekler: `--report-threshold 90`, `--no-verify` (ikinci okumayı kapatır, ~%20 daha hızlı),
+`--no-spellcheck`.
+
 ## Kurulum
 
 ```bash
@@ -76,6 +122,8 @@ cikti/
 ├── rapor_tablolar.json   # sayfa, tür, koordinat (piksel ve PDF noktası), hücreler, span'ler, güven
 ├── images/s002_t01.png   # tablo görüntüleri (sXXX = sayfa, tYY = sayfadaki sıra)
 ├── csv/s002_t01.csv      # ; ayraçlı, UTF-8 BOM (Excel Türkçe karakterleri doğru açar)
+├── rapor_guven_raporu.csv
+├── supheli_hucreler/     # güven raporundaki hücrelerin görüntüleri
 └── debug/sayfa_002.jpg   # --debug ile
 ```
 
@@ -103,7 +151,7 @@ Hız: 4 çekirdekte sayfa başına ~2 sn (OCR), metin katmanıyla ~0,2 sn.
 
 ## Bilinen sınırlar / ipuçları
 
-* OCR hatası hiçbir zaman sıfır değildir: Excel'de **sarı** hücreleri kontrol edin. Dijital
+* OCR hatası hiçbir zaman sıfır değildir: **Güven Raporu** sayfasını ve renkli hücreleri kontrol edin. Dijital
   PDF'lerde `--engine auto` en güvenilir sonucu verir.
 * Çok küçük puntolu taramalarda `--dpi 400` deneyin.
 * Sayfalara bölünmüş (devam eden) tablolar ayrı tablolar olarak çıkar.

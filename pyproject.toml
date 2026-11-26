@@ -21,6 +21,9 @@ pdf2table = "pdf2table.cli:main"
 [tool.setuptools]
 packages = ["pdf2table"]
 
+[tool.setuptools.package-data]
+pdf2table = ["data/*.txt"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
