@@ -1,0 +1,70 @@
+"""Tesseract OCR sarmalayıcı (kelime + koordinat çıktısı)."""
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+
+import numpy as np
+import pytesseract
+
+from .models import Word
+
+
+def check_tesseract(lang: str) -> None:
+    if not shutil.which("tesseract"):
+        raise RuntimeError(
+            "Tesseract bulunamadı. Kurulum: 'apt-get install tesseract-ocr tesseract-ocr-tur' "
+            "(macOS: 'brew install tesseract tesseract-lang')."
+        )
+    have = set(pytesseract.get_languages(config=_base_config()))
+    missing = [lg for lg in lang.split("+") if lg not in have]
+    if missing:
+        raise RuntimeError(f"Tesseract dil paketi eksik: {missing}. Mevcut: {sorted(have)}")
+
+
+def _default_tessdata() -> str | None:
+    """Öncelik: PDF2TABLE_TESSDATA ortam değişkeni, sonra proje içindeki models/tessdata (tessdata_best)."""
+    env = os.environ.get("PDF2TABLE_TESSDATA")
+    if env:
+        return env
+    local = Path(__file__).resolve().parents[1] / "models" / "tessdata"
+    return str(local) if (local / "tur.traineddata").exists() else None
+
+
+TESSDATA_DIR: str | None = _default_tessdata()
+
+
+def set_tessdata_dir(path: str | None) -> None:
+    """tessdata_best gibi farklı bir model klasörü kullan."""
+    global TESSDATA_DIR
+    TESSDATA_DIR = path
+
+
+def _base_config() -> str:
+    return f'--tessdata-dir "{TESSDATA_DIR}"' if TESSDATA_DIR else ""
+
+
+def ocr_words(img: np.ndarray, lang: str = "tur+eng", psm: int = 6, extra: str = "",
+              min_conf: float = 0.0) -> list[Word]:
+    """Görüntüdeki kelimeleri piksel koordinatlarıyla döndürür."""
+    config = f"{_base_config()} --oem 1 --psm {psm} -c preserve_interword_spaces=1 {extra}".strip()
+    d = pytesseract.image_to_data(img, lang=lang, config=config, output_type=pytesseract.Output.DICT)
+    words: list[Word] = []
+    for i, txt in enumerate(d["text"]):
+        txt = (txt or "").strip()
+        conf = float(d["conf"][i])
+        if not txt or conf < min_conf:
+            continue
+        x, y, w, h = d["left"][i], d["top"][i], d["width"][i], d["height"][i]
+        words.append(Word(txt, x, y, x + w, y + h, conf))
+    return words
+
+
+def ocr_line(img: np.ndarray, lang: str = "tur+eng", whitelist: str | None = None) -> tuple[str, float]:
+    """Tek satırlık küçük bir görüntüyü (hücre) okur."""
+    extra = f"-c tessedit_char_whitelist={whitelist}" if whitelist else ""
+    words = ocr_words(img, lang=lang, psm=7, extra=extra)
+    if not words:
+        return "", 0.0
+    return " ".join(w.text for w in words), float(np.mean([w.conf for w in words]))
