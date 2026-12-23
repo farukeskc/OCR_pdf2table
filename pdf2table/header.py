@@ -27,6 +27,7 @@ _DATE_PARTS = re.compile(
     rf"|\d{{1,2}}[./]\d{{1,2}}[./](?:19|20)\d\d"  # 31.12.2025
     rf"|\d{{1,2}}\s*(?:{_MONTHS})(?:\s*(?:19|20)\d\d)?"  # 31 Aralık 2025, 1 Ocak
     rf"|\b(?:19|20)\d\d\b")
+_DATE_END = re.compile(rf"(?:{_MONTHS}|(?:19|20)\d\d)$")
 _PERIOD = re.compile(r"\b(?:cari|önceki|geçmiş)\s+(?:dönem|yıl)")
 _AUDIT = re.compile(r"denetimden\s+(?:geçmiş|geçmemiş)")
 _NOTE_HEAD = re.compile(r"(?:dip\s*)?not(?:u|lar|ları)?(?:\s*(?:no|ref\w*|numara\w*))?[.:]?|notes?")
@@ -100,7 +101,8 @@ def assign_line(ln: Line, seps: list[float], hmed: float, values: list[int]) -> 
     for w in ln.words:
         k = assign_col(w, seps)
         if (prev is not None and k > prev_col and k in values and w.x0 - prev.x1 <= 0.7 * hmed
-                and not looks_numeric(w.text) and not looks_numeric(prev.text)):
+                and ((not looks_numeric(w.text) and not looks_numeric(prev.text))
+                     or (w.text.strip().endswith(")") and "(" not in w.text and prev.text.strip().startswith("(")))):
             k = prev_col
         row[k].append(w)
         prev, prev_col = w, k
@@ -189,6 +191,44 @@ def header_end(lines: list[Line], hmed: float) -> int:
     return 0
 
 
+_SECTION_TITLE = re.compile(r"not\s+\d+\s*[-–—]|\d{1,2}\.\d{1,2}\.?\s+\D|.*aşağıda(?:ki|\b).*|.*gibidir\s*[:.]?$")
+
+
+def skip_titles(lines: list[Line], hmed: float) -> int:
+    """Bölgenin başına karışmış bölüm başlığı / açıklama cümlesi satırlarının sayısı ('2.4 Önemli Muhasebe
+    Politikalarının Özeti (Devamı)', 'Yedeklerin detayı aşağıdaki gibidir:'). Sayfadaki metindir, tablonun değil."""
+    n = 0
+    left = min((ln.x0 for ln in lines), default=0.0)
+    for ln in lines[:-1]:
+        if ln.x0 > left + 2 * hmed or not _SECTION_TITLE.match(tr_lower(ln.text.strip())) \
+                or len(segments(_explode(ln), 2.5 * hmed)) > 1:
+            break
+        n += 1
+    return n
+
+
+def inner_headers(lines: list[Line], hmed: float) -> list[tuple[int, int]]:
+    """Gövdenin ortasında yeniden başlayan başlıklar: [ilk, son) satır aralıkları.
+
+    Aynı tablonun ikinci dönemi kendi başlığıyla verilir ('1 Temmuz - 30 Eylül 2026 | ...' / 'Diğer | Toplam | ...').
+    Etiketi olmayan, tarihlerden oluşan bir satırla başlar, değer satırıyla biter.
+    """
+    left = min((ln.x0 for ln in lines), default=0.0)
+    right = max((ln.x1 for ln in lines), default=0.0)
+    texts = [[seg_text(s) for s in segments(_explode(ln), 1.0 * hmed)] for ln in lines]
+    out, i = [], 1
+    while i < len(lines):
+        if len(texts[i]) >= 2 and lines[i].x0 > left + 0.2 * (right - left) and all(map(is_period_label, texts[i])):
+            j = i + 1
+            while j < len(lines) and len(texts[j]) >= 2 and not any(map(is_value, texts[j])):
+                j += 1
+            if j < len(lines) and j - i <= 6 and any(map(is_value, texts[j][1:])):
+                out.append((i, j))
+            i = j
+        i += 1
+    return out
+
+
 @dataclass
 class _Seg:
     words: list[Word]
@@ -237,7 +277,8 @@ def _rule_below(masks, s: _Seg, y_next: float, hmed: float) -> tuple[float, floa
     """Başlığın hemen altındaki, kendi alt başlıklarını kapsayan yatay çizginin x aralığı."""
     if masks is None:
         return None
-    ya, yb = int(s.y1 - 0.15 * hmed), int(min(y_next + 0.3 * hmed, s.y1 + 1.5 * hmed))
+    # OCR kutusu altı çizili kelimede çizginin altına taşabilir: arama yazının ortasının altından başlar
+    ya, yb = int(s.y0 + 0.65 * (s.y1 - s.y0)), int(min(y_next + 0.3 * hmed, s.y1 + 1.5 * hmed))
     band = masks.horizontal[max(0, ya):max(ya + 1, yb)]
     if not band.size:
         return None
@@ -262,7 +303,10 @@ def _line_segs(ln: Line, i: int, hmed: float, rules: list[float]) -> list[_Seg]:
     for seg in segments(Line(_without_rule_debris(_explode(ln).words)), 1.0 * hmed) if ln.words else []:
         cur = [seg[0]]
         for a, b in zip(seg, seg[1:]):
-            if any(a.x1 - 3 <= x <= b.x0 + 3 for x in rules):
+            # '30 Eylül 31 Aralık': bitişik basılmış iki sütunun tarihleri ('1 Ocak - 31 Aralık' aralığı bölünmez)
+            two_dates = re.match(r"\d{1,2}\b", b.text.strip()) and _DATE_END.search(tr_lower(a.text.strip())) \
+                and re.match(rf"\d{{1,2}}\s*(?:{_MONTHS})", tr_lower(" ".join(w.text for w in seg[seg.index(b):])))
+            if two_dates or any(a.x1 - 3 <= x <= b.x0 + 3 for x in rules):
                 out.append(_Seg(cur, i))
                 cur = []
             cur.append(b)
@@ -433,9 +477,12 @@ def header_cells(lines: list[Line], cols: Columns, hmed: float, masks=None) -> t
             if rule and any(o is not s and rule[0] <= o.cx <= rule[1] for o in segs):
                 rule = None  # çizgi birden çok başlığın altından geçiyor: gruplamaya kanıt değil
             if rule and rule[0] > lab_x0 + 0.2 * max(0.0, f_ext[0] - lab_x0):
-                inside = [j for j in cols.values if rule[0] - hmed <= sum(cols.ext[j]) / 2 <= rule[1] + hmed]
+                # sütun, alt başlığıyla birlikte en az yarısı çizginin üstünde kalıyorsa başlığa bağlıdır; çizginin
+                # ucuna değen komşu sütun ('Paylara ilişkin primler') değildir
+                inside = [j for j in cols.values if rule[0] <= sum(cols.ext[j]) / 2 <= rule[1]
+                          or min(rule[1], box[j][1]) - max(rule[0], box[j][0]) >= 0.5 * (box[j][1] - box[j][0])]
                 # çizgi yalnız bir alt grubun üstündeyse kanıttır; başlığın son satırının altı değil
-                if len(inside) >= 2 and all(j in sub for j in inside):
+                if inside and all(j in sub for j in inside):
                     s.cols = inside
         rest = [s for s in segs if s.cols != [cols.notes]]
         if below and any(not s.cols for s in rest):

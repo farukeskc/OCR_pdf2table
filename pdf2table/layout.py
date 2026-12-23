@@ -21,6 +21,8 @@ def clean_words(words: list[Word]) -> list[Word]:
             continue  # dikey çizgi kalıntısı / leke
         if not t:
             continue
+        if w.h < 0.35 * hmed and w.conf < 60 and any(ch.isalnum() for ch in t):
+            continue  # kırpma sınırında kalan harf kırıntısı ya da çizgi artığı: harf ve rakam bu kadar basık olamaz
         if len(t) == 1 and not t.isalnum() and t not in "-–—%":
             continue  # tek başına '.', '«', '*' gibi işaretler: tarama gürültüsü
         if w.conf < 20 and not any(ch.isalnum() for ch in t):

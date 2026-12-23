@@ -267,12 +267,24 @@ USD/EUR/GBP toplamları kalemlerin toplamına eşit değildir; bu, kaynak belged
 
 * **Üst başlık + alt başlık:** Üst başlık, altındaki her alt başlığa tek tek yazılır:
   `CARİ DÖNEM (31/03/2026)` → `CARİ DÖNEM (31/03/2026) TP`, `CARİ DÖNEM (31/03/2026) YP`, `CARİ DÖNEM (31/03/2026) Toplam`.
+  Üst başlığın altı çiziliyse kapsadığı sütunlar çizginin uzunluğundan belirlenir.
+* **Gövdede yeniden başlayan başlık:** Tablonun ortasında ikinci dönem kendi başlığıyla verilirse
+  (`1 Temmuz - 30 Eylül 2026 | …`) bu satır da başlık olarak işaretlenir.
 * **Bölünmüş başlık:** Birkaç satıra yayılan sütun başlığı tek hücrede birleştirilir.
 * **Notlar / Dipnot:** Değer sütununa yakın dursa da ayrı sütun olarak çıkar.
 * **Alt alta tablolar:** Başlığı yalnız üsttekinde olan, aynı sütun düzenindeki tabloların alttakine de başlık yazılır.
   Tekrarlanan başlık hücreleri JSON'da `repeated` ile işaretlenir ve güven raporuna girmez.
 * **Virgül / nokta:** Tablodaki sayıların belirgin çoğunluğundan farklı ayraç kullanan tek tük sayı çoğunluğa uydurulur.
   Değişiklik sessiz yapılmaz: hücre "otomatik düzeltildi" olarak, eski ve yeni hâliyle güven raporunda görünür.
+* **Sayısız listeler:** İçinde tutar olmayan ama sütunları hizalı listeler de tablo sayılır
+  (`Bağlı Ortaklıklar | Ülke | Faaliyet konusu`). Yan yana sütunlarda akan düz yazı tablo sayılmaz.
+
+### OCR'a özgü denetimler
+
+* **Atlanan yazılar:** Tesseract tam sayfa okurken bazı blokları (dar bir tutar sütunu, tarih satırı, baştan sona `-`
+  olan sütun) hiç döndürmez. Mürekkep olup da okunmamış yerler bulunur ve ayrıca okunur.
+* **7 / 1 ayrımı:** `7.769` yerine `7.169` okunması rakamın şeklinden denetlenir. Düzeltme güven raporunda görünür.
+* **Ay adları:** Tarih içindeki yanlış okunmuş ay adı düzeltilir (`30 Evlül 2026` → `30 Eylül 2026`).
 
 ## Bilinen sınırlar / ipuçları
 
@@ -282,7 +294,8 @@ USD/EUR/GBP toplamları kalemlerin toplamına eşit değildir; bu, kaynak belged
 * Sayfalara bölünmüş (devam eden) tablolar ayrı tablolar olarak çıkar.
 * Başlıksız alt tabloya başlık yalnız **aynı sayfadaki** üst tablodan alınır; sonraki sayfaya devam eden tabloya alınmaz.
 * Bir tabloda virgüllü ve noktalı yazımın hangisinin çoğunlukta olduğu belli değilse ayraçlar değiştirilmez.
-* Özkaynak değişim tablosundaki "Kar veya Zararda Yeniden Sınıflandırılmayacak / Sınıflandırılacak" grup başlıklarının
+* Özkaynak değişim tablosunda üst başlıkların altı çizili değilse, "Kar veya Zararda Yeniden Sınıflandırılmayacak /
+  Sınıflandırılacak" grup başlıklarının
   hangi sütunları kapsadığı, sayfa çiziminden değil bankaların standart (BDDK) tablo düzeninden belirlenir.
 * Yatay (landscape) döndürülmüş sayfalar için otomatik 90° döndürme henüz yok.
 * Hücrelerinde çok satırlı metin bulunan, çizgisiz metin ağırlıklı tablolarda (hedef/KPI tabloları) satırlar

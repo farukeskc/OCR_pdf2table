@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -72,7 +73,37 @@ def ocr_words(img: np.ndarray, lang: str = "tur+eng", psm: int = 6, extra: str =
         if k != 1.0:
             x, y, w, h = (round(v / k) for v in (x, y, w, h))
         words.append(Word(txt, x, y, x + w, y + h, conf))
+    return fix_months(words)
+
+
+_MONTHS = ("Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık")
+
+
+def fix_months(words: list[Word]) -> list[Word]:
+    """Tarih içindeki yanlış okunmuş ay adını düzeltir: '30 Evlül 2026', '30 Eyliil 2026' → '30 Eylül 2026'.
+
+    Kelimenin solunda gün, sağında yıl aranır; iki satırlı başlıkta ('30 Eylül | 30 Eylül' / '2026 | 2025') yılın
+    yerinde yandaki sütunun günü bulunabilir. En çok bir harflik farka izin verilir."""
+    for a, w, b in zip(words, words[1:], words[2:] + [None]):
+        if not re.fullmatch(r"[-–—]?(?:0?[1-9]|[12]\d|3[01])", a.text) or w.text in _MONTHS or not w.text.isalpha():
+            continue
+        year = b is not None and re.fullmatch(r"(?:19|20)\d\d\W?", b.text) is not None
+        if not year and (w.text.lower() == "kısım" or not (b is None or re.fullmatch(r"\d{1,2}|[-–—]", b.text))):
+            continue
+        for m in _MONTHS:
+            want = m.replace("i", "İ").replace("ı", "I").upper() if w.text.isupper() else m
+            if len(m) < 5 and not year or w.text == want:
+                continue
+            ii = w.text.replace("ii", "ü")
+            if any(_one_edit(v, want) for v in (w.text, ii, ii.replace("h", "lı"))):
+                w.fix = f"Türkçe karakter düzeltildi: {w.text!r} → {want!r}"
+                w.text = want
+                break
     return words
+
+
+def _one_edit(a: str, b: str) -> bool:
+    return a == b or (len(a) == len(b) and sum(x != y for x, y in zip(a, b)) <= 1)
 
 
 TESS_MAX_SIDE = 32000  # Tesseract'ın kabul ettiği en büyük kenar 32767 piksel

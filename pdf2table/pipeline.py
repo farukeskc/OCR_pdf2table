@@ -4,8 +4,9 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import re
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import cv2
@@ -78,6 +79,43 @@ def _refine_numeric_words(gray: np.ndarray, words: list[Word], opts: ExtractOpti
     return out
 
 
+_ONE_SEVEN_RE = re.compile(r"[(\-]?[\d.,]*[17][\d.,]*[)%]?")
+
+
+def fix_one_seven(gray: np.ndarray, words: list[Word]) -> list[Word]:
+    """OCR'ın sık karıştırdığı 7 ile 1'i rakamın şeklinden denetler ('7.769' yerine '7.169' okunması).
+
+    7'nin üst kenarı geniş, altı dardır; 1'in üstü dardır, altı ya dar ya da (tırnaklı fontta) geniştir. Ölçü
+    yüksekliğe oranlıdır. Kelimedeki parça sayısı karakter sayısına eşit değilse (bitişik/kopuk baskı) dokunulmaz.
+    """
+    out = []
+    for w in words:
+        t = w.text.strip()
+        if not _ONE_SEVEN_RE.fullmatch(t):
+            out.append(w)
+            continue
+        crop = gray[max(0, int(w.y0) - 3):int(w.y1) + 3, max(0, int(w.x0) - 4):int(w.x1) + 4]
+        ink = (crop < 140).astype(np.uint8)
+        stats = cv2.connectedComponentsWithStats(ink, connectivity=8)[2][1:] if ink.size else []
+        parts = sorted((s for s in stats if s[4] >= 5), key=lambda s: s[0])
+        new = list(t)
+        if len(parts) == len(t):
+            for i, (ch, (x, y, bw, bh, _)) in enumerate(zip(t, parts)):
+                if ch not in "17" or bh < 12:
+                    continue
+                glyph, q = ink[y:y + bh, x:x + bw], max(1, round(0.18 * bh))
+                top, bottom = (np.ptp(np.where(g.any(axis=0))[0]) / bh for g in (glyph[:q], glyph[-q:]))
+                if top >= 0.48 and top - bottom >= 0.34:
+                    new[i] = "7"
+                elif top <= 0.43 and top - bottom <= 0.24:
+                    new[i] = "1"
+        text = "".join(new)
+        if text != t:
+            w = replace(w, text=text, fix=f"7/1 ayrımı rakamın şeklinden düzeltildi: {t!r} → {text!r}")
+        out.append(w)
+    return out
+
+
 def _ocr_cell(img: np.ndarray, box, opts: ExtractOptions) -> tuple[str, float]:
     """Çizgili tablodaki tek bir hücreyi, tek satır kipinde (psm 7) okur."""
     x0, y0, x1, y1 = (int(v) for v in box)
@@ -137,6 +175,84 @@ def repair_broken_words(gray: np.ndarray, words: list[Word], lang: str) -> list[
     return out
 
 
+def missed_ink(clean: np.ndarray, words: list[Word], hmed: float) -> list[tuple[int, int, int, int]]:
+    """Hiçbir kelimenin kaplamadığı, yazı boyutundaki mürekkep parçalarının kutuları."""
+    ink = (clean < 150).astype(np.uint8)
+    for w in words:
+        p = int(0.25 * hmed)
+        ink[max(0, int(w.y0) - p):int(w.y1) + p, max(0, int(w.x0) - p):int(w.x1) + p] = 0
+    joined = cv2.dilate(ink, np.ones((3, max(3, int(1.2 * hmed))), np.uint8))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(joined, connectivity=8)
+    out = []
+    for x, y, w, h, _ in stats[1:n]:
+        x, y, w, h = int(x), int(y), int(w), int(h)
+        fill = float(ink[y:y + h, x:x + w].mean())
+        if 0.5 * hmed <= h <= 2.2 * hmed and w >= 1.8 * hmed and 0.05 <= fill <= 0.6:
+            out.append((x, y, x + w, y + h))
+    return out
+
+
+def recover_missed_words(clean: np.ndarray, words: list[Word], lang: str, max_boxes: int = 200) -> list[Word]:
+    """Tesseract tam sayfa kipinde bazı blokları (dar bir tutar sütunu, tarih başlığı satırı) hiç döndürmez; tablo
+    sınırı da o bloklar yokmuş gibi çizilir. Kaplanmamış yazılar alt alta dizilip tek seferde ayrıca okunur."""
+    if not words:
+        return []
+    hmed = median_height(words)
+    dashes = _missed_dashes(clean, words, hmed)
+    boxes = missed_ink(clean, words, hmed)
+    if not boxes or len(boxes) > max_boxes:  # çok sayıda parça: yazı değil, resim ya da kirli tarama
+        return dashes
+    m, gap = int(0.4 * hmed), int(1.2 * hmed)
+    H, W = clean.shape[:2]
+    rows, y = [], gap
+    for x0, y0, x1, y1 in boxes:
+        x0, y0, x1, y1 = max(0, x0 - m), max(0, y0 - m), min(W, x1 + m), min(H, y1 + m)
+        rows.append((y, x0, y0, x1, y1))
+        y += y1 - y0 + gap
+    sheet = np.full((y, max(r[3] - r[1] for r in rows) + 2 * gap), 255, np.uint8)
+    for y, x0, y0, x1, y1 in rows:
+        sheet[y:y + y1 - y0, gap:gap + x1 - x0] = clean[y0:y1, x0:x1]
+    out = []
+    for w in ocr_words(sheet, lang=lang, psm=6, min_conf=60.0):
+        row = next((r for r in rows if r[0] <= w.cy <= r[0] + r[4] - r[2]), None)
+        if row and any(ch.isalnum() for ch in w.text):
+            out.append(w.shifted(row[1] - gap, row[2] - row[0]))
+    if out:
+        log.info("tam sayfa okumada atlanan %d kelime ayrıca okundu: %s", len(out), " ".join(w.text for w in out)[:120])
+    return out + dashes
+
+
+def _drop_phantom_dashes(clean: np.ndarray, words: list[Word]) -> list[Word]:
+    """Tesseract, silinen çizginin ya da geniş boşluğun yerinde olmayan bir '—' uydurabilir ('Türkiye — Petrol'):
+    kutusunda mürekkep bulunmayan tireleri atar."""
+    def inked(w: Word) -> bool:
+        x0, y0, x1, y1 = max(0, int(w.x0)), max(0, int(w.y0)), int(np.ceil(w.x1)), int(np.ceil(w.y1))
+        reg = clean[y0:y1, x0:x1]
+        around = clean[max(0, y0 - 12):y1 + 12, x0:x1]  # kutu tirenin kendisi kadar dar olabilir: zemin çevreden
+        return bool(reg.size) and int(np.percentile(around, 75)) - int(reg.min()) > 60
+
+    return [w for w in words if w.text.strip() not in ("-", "–", "—", "--") or inked(w)]
+
+
+def _missed_dashes(clean: np.ndarray, words: list[Word], hmed: float) -> list[Word]:
+    """Baştan sona '-' olan tutar sütunu tam sayfa okumada görülmez. Tutar satırlarının hizasında, alt alta en az üç
+    kez tekrarlanan kısa yatay çizgiler '-' sayılır (tablo çizgileri görüntüden zaten silinmiştir)."""
+    ink = (clean < 150).astype(np.uint8)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    amounts = [w for w in words if looks_numeric(w.text) and w.h >= 0.6 * hmed]
+    found = []
+    for x, y, w, h, area in stats[1:n]:
+        if not (0.2 * hmed <= w <= 0.9 * hmed and h <= 0.2 * hmed and w >= 2 * h and area >= 0.75 * w * h):
+            continue
+        x, y, w, h = int(x), int(y), int(w), int(h)
+        cy = y + h / 2
+        if any(a.x0 - hmed <= x <= a.x1 + hmed and a.y0 - 2 <= cy <= a.y1 + 2 for a in words):
+            continue
+        if any(a.y0 + 0.3 * a.h <= cy <= a.y1 - 0.15 * a.h for a in amounts):
+            found.append(Word("-", x, y, x + w, y + h, 80.0))
+    return [d for d in found if sum(abs(d.x1 - o.x1) <= 0.3 * hmed and abs(d.cy - o.cy) <= 8 * hmed for o in found) >= 3]
+
+
 def process_page(pdf_path: str, page_no: int, opts: ExtractOptions) -> PageResult:
     if opts.tessdata_dir:
         set_tessdata_dir(opts.tessdata_dir)
@@ -161,7 +277,9 @@ def process_page(pdf_path: str, page_no: int, opts: ExtractOptions) -> PageResul
 
     masks = imaging.ruling_lines(gray)
     if engine == "ocr":
-        words = ocr_words(imaging.remove_lines(gray, masks), lang=opts.lang, psm=3)
+        clean_page = imaging.remove_lines(gray, masks)
+        words = _drop_phantom_dashes(clean_page, ocr_words(clean_page, lang=opts.lang, psm=3))
+        words += recover_missed_words(clean_page, words, opts.lang)
     else:
         words = drop_hidden_words(imaging.remove_lines(gray, masks), words, page_no)
         if opts.engine == "auto":  # Tesseract kurulu (auto'da denetlenir): bozuk glifli kelimeleri görüntüden oku
@@ -175,18 +293,23 @@ def process_page(pdf_path: str, page_no: int, opts: ExtractOptions) -> PageResul
         x0, y0, x1, y1 = det.bbox
         p = opts.pad
         cx0, cy0, cx1, cy1 = max(0, x0 - p), max(0, y0 - p), min(W, x1 + p), min(H, y1 + p)
+        if engine == "ocr":
+            cy0, cy1 = _whole_lines(words, cx0, cy0, cx1, cy1)
         crop_gray = gray[cy0:cy1, cx0:cx1]
         crop_masks = masks.crop(cx0, cy0, cx1, cy1)
 
         if engine == "ocr" and opts.reocr_tables:
             clean = imaging.remove_lines(crop_gray, crop_masks)
-            twords = clean_words(ocr_words(clean, lang=opts.lang, psm=6))
+            twords = clean_words(_drop_phantom_dashes(clean, ocr_words(clean, lang=opts.lang, psm=6)))
             if opts.refine_numbers:
                 twords = _refine_numeric_words(clean, twords, opts)
         else:
             twords = [w.shifted(-cx0, -cy0) for w in words if cx0 <= w.cx <= cx1 and cy0 <= w.cy <= cy1]
             if engine == "ocr" and opts.refine_numbers:
                 twords = _refine_numeric_words(imaging.remove_lines(crop_gray, crop_masks), twords, opts)
+
+        if engine == "ocr":
+            twords = fix_one_seven(crop_gray, twords)
 
         if det.kind == "bordered":
             cell_ocr = None
@@ -203,6 +326,10 @@ def process_page(pdf_path: str, page_no: int, opts: ExtractOptions) -> PageResul
             continue
         if engine == "ocr" and opts.verify:
             second_reading(imaging.remove_lines(crop_gray, crop_masks), cells, opts.lang)
+            for c in cells:  # şekilden kesinleşen 7/1 için aynı hatayı yapan ikinci okuma karşı kanıt değildir
+                if c.alt_text and any(f.startswith("7/1 ayrımı") for f in c.flags) \
+                        and c.alt_text.replace("7", "1") == c.text.replace("7", "1"):
+                    c.alt_text = c.text
         if res.tables and opts.merge_header:
             # aynı sütunları paylaşan ama başlıksız basılmış alttaki tablo: üsttekinin başlıklarını al
             _shift_boxes(cells, cx0, cy0)
@@ -234,6 +361,28 @@ def process_page(pdf_path: str, page_no: int, opts: ExtractOptions) -> PageResul
                         cv2.FONT_HERSHEY_SIMPLEX, 1.2, color, 3)
         res.debug = dbg
     return res
+
+
+def _whole_lines(words: list[Word], x0: int, y0: int, x1: int, y1: int) -> tuple[int, int]:
+    """Kırpma sınırını, komşu yazı satırlarını ortadan kesmeyecek biçimde kaydırır (yarım satır OCR'da anlamsız
+    kelimeler üretir). Çoğu dışarıda kalan satır dışarıda bırakılır, çoğu içeride olan tümüyle alınır."""
+    near = [w for w in words if w.x1 > x0 and w.x0 < x1]
+    hmed = median_height(near) if near else 0.0
+    near = [w for w in near if w.h <= 1.6 * hmed]  # dikey yazı ve çizgi artığı satır sınırı değildir
+
+    def cut(y: float) -> list[Word]:
+        return [w for w in near if w.y0 < y < w.y1]
+
+    ny0, ny1 = y0, y1
+    if out := [w.y1 for w in cut(y0) if w.cy < y0]:
+        ny0 = int(max(out)) + 1
+    if inner := cut(ny0):
+        ny0 = max(0, int(min(w.y0 for w in inner if w.cy >= y0) if any(w.cy >= y0 for w in inner) else ny0) - 2)
+    if out := [w.y0 for w in cut(y1) if w.cy > y1]:
+        ny1 = int(min(out)) - 1
+    if inner := [w for w in cut(ny1) if w.cy <= y1]:
+        ny1 = int(max(w.y1 for w in inner)) + 2
+    return ny0, ny1
 
 
 def _shift_boxes(cells, dx: int, dy: int) -> None:

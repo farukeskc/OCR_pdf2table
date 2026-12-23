@@ -15,6 +15,7 @@ class Word:
     conf: float = 100.0
     bold: bool | None = None  # metin katmanında fonttan bilinir; OCR'da bilinmez (None)
     parts: "list[Word] | None" = None  # öbeklenmiş kelimeler ('Maddi Duran') için tek tek kelimeler
+    fix: str | None = None  # okunan metne yapılan düzeltmenin açıklaması (hücrenin flags listesine geçer)
 
     @property
     def cx(self) -> float:
@@ -96,7 +97,7 @@ class Cell:
                     min_conf=float(min(w.conf for w in words)),
                     bbox=(int(min(w.x0 for w in words)), int(min(w.y0 for w in words)),
                           int(max(w.x1 for w in words)), int(max(w.y1 for w in words))),
-                    bold=weights.pop() if len(weights) == 1 else None)
+                    flags=[w.fix for w in words if w.fix], bold=weights.pop() if len(weights) == 1 else None)
 
 
 @dataclass

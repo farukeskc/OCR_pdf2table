@@ -36,7 +36,7 @@ _TOTAL_RE = re.compile(r"\b(toplam|toplamı|total)\b", re.IGNORECASE)
 
 
 _CORRECTION_PREFIXES = ("toplam kontrolüyle düzeltildi", "binlik ayraç düzeltildi", "Türkçe karakter düzeltildi",
-                        "ayraç tablonun biçimine uyduruldu", "sütun biçimine uymuyor; ikinci okuma kullanıldı")
+                        "7/1 ayrımı", "ayraç tablonun biçimine uyduruldu", "sütun biçimine uymuyor; ikinci okuma kullanıldı")
 
 
 _STYLE = {"name": "tr"}  # skorlanan tablonun sayı yazımı: 'tr' 1.234,5 / 'en' 1,234.5
@@ -253,7 +253,7 @@ def _note_cols(table: Table) -> set[int]:
     out = set()
     for j in range(1, table.n_cols):
         head = table.cell_at(0, j)
-        if head and re.search(r"\b(dipnot|not|note|notes)\b", head.text, re.IGNORECASE):
+        if head and re.search(r"\b(dipnot(lar)?|not(lar)?|notes?)\b", head.text, re.IGNORECASE):
             out.add(j)
             continue
         vals = [table.cell_at(r, j) for r in range(1, table.n_rows)]
