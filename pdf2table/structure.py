@@ -7,6 +7,8 @@ import numpy as np
 
 from .detect import _count_long_lines
 from .imaging import LineMasks
+from .header import (Columns, add_note_column, analyse_columns, assign_col, assign_line, collapse_spans, header_cells,
+                     header_end, is_period_label, is_value, join_header, repeat_block_headers)
 from .layout import group_lines, median_height
 from .models import Cell, Line, Word
 from .numbers import clean_cell_text, clean_numeric_text, is_dash, looks_numeric
@@ -69,7 +71,7 @@ def gap_columns(lines: list[Line], seps: list[float], hmed: float) -> list[float
     attached: set[int] = set()  # soldaki kelimeye kelime aralığıyla bitişik: o öbeğin devamı ('... itibarıyla bakiyeler')
     for ln in lines:
         for i, w in enumerate(ln.words):
-            cols[_assign_col(w, seps)].append(w)
+            cols[assign_col(w, seps)].append(w)
             if i and w.x0 - ln.words[i - 1].x1 <= 1.2 * hmed:
                 attached.add(id(w))
     out = list(seps)
@@ -84,7 +86,7 @@ def gap_columns(lines: list[Line], seps: list[float], hmed: float) -> list[float
         mids = [w for w in cols[k] + cols[k + 1] if w.x0 > l_edge + 0.3 * hmed and w.x1 < r_edge - 0.3 * hmed
                 and id(w) not in attached]
         rows = {round(w.cy / max(1.0, hmed)) for w in mids}
-        if len(mids) < 2 or len(rows) < 2:
+        if (len(mids) < 2 or len(rows) < 2) and not any(_is_note_beside_value(w, lines) for w in mids):
             continue
         a, b = min(w.x0 for w in mids), max(w.x1 for w in mids)
         out.remove(s)
@@ -92,15 +94,13 @@ def gap_columns(lines: list[Line], seps: list[float], hmed: float) -> list[float
     return sorted(out)
 
 
-def _assign_col(w: Word, seps: list[float]) -> int:
-    """Kelimeyi en çok örtüştüğü sütuna atar."""
-    bounds = [-1e9] + seps + [1e9]
-    best, best_ov = 0, -1.0
-    for k in range(len(bounds) - 1):
-        ov = min(w.x1, bounds[k + 1]) - max(w.x0, bounds[k])
-        if ov > best_ov:
-            best, best_ov = k, ov
-    return best
+def _is_note_beside_value(w: Word, lines: list[Line]) -> bool:
+    """Tek satırda dolu dipnot sütunu: tutarın solunda ayrı duran kısa sayı ('13   (1.906.553)')."""
+    if not re.fullmatch(r"\d{1,2}", w.text.strip()):
+        return False
+    ln = next(ln for ln in lines if any(x is w for x in ln.words))
+    after = [x for x in ln.words if x.x0 > w.x1]
+    return bool(after) and is_value(after[0].text) and len(after[0].text) >= 4 and after[0].x0 - w.x1 >= 0.8 * w.h
 
 
 # --------------------------------------------------------------------------- çizgisiz
@@ -127,23 +127,124 @@ def _merge_cells(a: Cell, b: Cell) -> Cell:
                 min_conf=min(mins) if mins else None, bbox=_union(a.bbox, b.bbox), bold=bold)
 
 
-def build_borderless(words: list[Word], width: int, merge_header: bool = True,
-                     merge_wrapped: bool = True) -> tuple[list[Cell], int, int]:
+def build_borderless(words: list[Word], width: int, merge_header: bool = True, merge_wrapped: bool = True,
+                     masks: LineMasks | None = None) -> tuple[list[Cell], int, int]:
     if not words:
         return [], 0, 0
     hmed = median_height(words)
     lines = group_lines(words)
-    seps = gap_columns(lines, column_separators(lines, width, hmed), hmed)
-    ncol = len(seps) + 1
-    grid: Grid = []
-    for i, ln in enumerate(lines):
-        row: list[list[Word]] = [[] for _ in range(ncol)]
-        for w in ln.words:
-            row[_assign_col(w, seps)].append(w)
-        grid.append([Cell.from_words(i, j, ws, clean_cell_text(" ".join(w.text for w in ws)))
-                     for j, ws in enumerate(row)])
-    grid = _postprocess(grid, merge_header, merge_wrapped)
+    k = header_end(lines, hmed)
+    grid = _grid_with_header(lines, k, width, hmed, merge_header, merge_wrapped, masks) if k else None
+    if grid is None:  # başlığı ya da sayısal sütunu olmayan tablo
+        lines, seps, cols = _find_columns(lines, [], width, hmed)
+        grid = _postprocess(_grid(lines, seps, hmed, cols.values if cols else []), merge_header, merge_wrapped)
     return _flatten(grid)
+
+
+def _grid(lines: list[Line], seps: list[float], hmed: float, values: list[int]) -> Grid:
+    return [[Cell.from_words(i, j, ws, clean_cell_text(" ".join(w.text for w in ws)))
+             for j, ws in enumerate(assign_line(ln, seps, hmed, values))] for i, ln in enumerate(lines)]
+
+
+def _grid_with_header(lines: list[Line], k: int, width: int, hmed: float, merge_header: bool, merge_wrapped: bool,
+                      masks: LineMasks | None) -> Grid | None:
+    """Sütunları gövdeden, başlığı kendi yerleşiminden çözer. Başlık bulunamazsa None."""
+    body = lines[k:]
+    # geniş/ortalanmış başlık kelimeleri sütun ayraçlarını bozmasın; gövde çok kısaysa tüm satırlara bakılır
+    enough = sum(1 for ln in body if sum(looks_numeric(w.text) for w in ln.words) >= 2) >= 3
+    body, _, cols = _find_columns(body, lines[:k] if not enough else [], width, hmed)
+    if cols is None:
+        return None
+    cols = add_note_column(cols, lines[:k], body, hmed)
+    rest = _grid(body, cols.seps, hmed, cols.values)
+    return _attach_header(lines[:k], rest, cols, hmed, merge_header, merge_wrapped, masks)
+
+
+def _find_columns(body: list[Line], extra: list[Line], width: int, hmed: float
+                  ) -> tuple[list[Line], list[float], Columns | None]:
+    """Gövdenin sütun ayraçları; çizgi kırıntıları temizlenmiş gövdeyle birlikte. extra: yalnız ayraç bulurken
+    bakılan ek (başlık) satırlar. Sayısal sütun yoksa Columns yerine None."""
+    def find(b: list[Line]) -> list[float]:
+        return gap_columns(extra + b, column_separators(extra + b, width, hmed), hmed)
+
+    seps = find(body)
+    noise = _noise_dashes(body, seps)
+    if noise:
+        body = [Line(ws) for ln in body if (ws := [w for w in ln.words if id(w) not in noise])]
+        seps = find(body)
+    cols = analyse_columns(body, seps)
+    if cols is not None:
+        keep = _drop_label_seps(body, cols, hmed)
+        if len(keep) < len(seps):
+            seps, cols = keep, analyse_columns(body, keep)
+    return body, seps, cols
+
+
+def _noise_dashes(body: list[Line], seps: list[float]) -> set[int]:
+    """OCR'da çizgi kırıntısından doğan sahte sütunlar: yalnız '—' içeren ve satırların azında dolu olanlar."""
+    cols: dict[int, list[Word]] = {}
+    for ln in body:
+        for w in ln.words:
+            cols.setdefault(assign_col(w, seps), []).append(w)
+    return {id(w) for ws in cols.values() if all(w.text.strip() == "—" for w in ws) and len(ws) <= 0.25 * len(body)
+            for w in ws}
+
+
+def _drop_label_seps(body: list[Line], cols: Columns, hmed: float) -> list[float]:
+    """Etiketin içinden geçen ayraçları kaldırır ('Alınan | Faizler'): ayracın iki yanındaki kelimeler satırların
+    çoğunda birbirine yalnız kelime aralığıyla bağlıysa orada sütun yoktur."""
+    keep = []
+    for i, s in enumerate(cols.seps):
+        if i in cols.values or i + 1 in cols.values:
+            keep.append(s)
+            continue
+        gaps, filled = [], 0
+        for ln in body:
+            left = [w for w in ln.words if assign_col(w, cols.seps) == i]
+            right = [w for w in ln.words if assign_col(w, cols.seps) == i + 1]
+            filled += bool(right)
+            if left and right:
+                gaps.append(min(w.x0 for w in right) - max(w.x1 for w in left))
+        limit = (0.7 if filled > 1 else 1.5) * hmed  # tek satırda dolu metin sütunu: büyük olasılıkla etiketin sonu
+        near = sum(g <= limit for g in gaps)
+        wide = len(gaps) - near
+        if near <= wide or near == 0:
+            keep.append(s)
+    return keep
+
+
+def _attach_header(lines: list[Line], body: Grid, cols: Columns, hmed: float, merge_header: bool, merge_wrapped: bool,
+                   masks: LineMasks | None) -> Grid | None:
+    """Gövdeden önceki satırları başlık / tablo adı / ara başlık olarak ayırıp gövdeye ekler."""
+    a, b, rows = header_cells(lines, cols, hmed, masks)
+    if not rows:
+        return None
+    ncol = len(cols.seps) + 1
+    if merge_header:
+        head = [[join_header([r[j] for r in rows], j) for j in range(ncol)]]
+    else:
+        head = [[join_header([r[j]], j) for j in range(ncol)] for r in rows]
+    top = _grid(lines[:a], cols.seps, hmed, cols.values)
+    if top and merge_header and _label_continues(top[-1], head[0], hmed):
+        j = next(j for j, c in enumerate(top[-1]) if c.text.strip())
+        head[0][j] = _merge_cells(top[-1][j], head[0][j])
+        head[0][j].header = True
+        top.pop()
+    grid = _drop_empty(top + head + _grid(lines[b:], cols.seps, hmed, cols.values) + body)
+    n = max(i for i, r in enumerate(grid) if any(c.header for c in r)) + 1
+    # birkaç satırlık gövdede sayısal sütunlar yeniden sayılarak bulunamaz; bilinenler verilir
+    known = [i for i, c in enumerate(grid[n - 1]) if c.col in cols.values]
+    grid = grid[:n] + (_merge_wrapped_labels(grid[n:], known) if merge_wrapped else grid[n:])
+    return repeat_block_headers(grid) if merge_header else grid
+
+
+def _label_continues(row: list[Cell], head: list[Cell], hmed: float) -> bool:
+    """Etiket sütununun başlığı sayısal başlıklardan önceki satırda mı başlıyor ('... Yansıtılan Finansal' / 'Varlıklar')?"""
+    cells = [c for c in row if c.text.strip()]
+    if len(cells) != 1 or _INLINE_CODE.match(cells[0].text):
+        return False
+    below = head[next(j for j, c in enumerate(row) if c.text.strip())]
+    return bool(below.text.strip()) and below.bbox[1] - cells[0].bbox[3] <= 0.8 * hmed
 
 
 def _flatten(grid: Grid) -> tuple[list[Cell], int, int]:
@@ -239,7 +340,7 @@ def _merge_rows(a: list[Cell], b: list[Cell]) -> list[Cell]:
     return [_merge_cells(x, y) if x.text.strip() else y for x, y in zip(a, b)]
 
 
-def _merge_wrapped_labels(grid: Grid) -> Grid:
+def _merge_wrapped_labels(grid: Grid, value_cols: list[int] | None = None) -> Grid:
     """Birden çok satıra taşmış etiketleri tek satırda toplar.
 
     Finansal tablolarda uzun etiket alt satıra kayar; değerler etiketin son satırında (ör. '... Yansıtılan
@@ -251,7 +352,7 @@ def _merge_wrapped_labels(grid: Grid) -> Grid:
     """
     if len(grid) < 2:
         return grid
-    vcols = _value_columns(grid)
+    vcols = _value_columns(grid) + (value_cols or [])
     first_val = min(vcols) if vcols else len(grid[0])
     lab = list(range(min(first_val, len(grid[0]))))
     if not lab:
@@ -353,7 +454,7 @@ def _merge_wrapped_labels(grid: Grid) -> Grid:
     for row in grid:
         if out and adjacent(out[-1], row) and not (code(out[-1]) and code(row)) and not (
                 inline_code(out[-1]) and inline_code(row)) and not weight_break(out[-1], row) and (
-                (label_only(out[-1]) and (label_only(row) or texts(row, range(first_val, len(row)))) and (
+                (label_only(out[-1]) and (starts_lower(row) or not is_period_label(label_text(out[-1]))) and (label_only(row) or texts(row, range(first_val, len(row)))) and (
                     full(out[-1]) or ends_open(out[-1]) or starts_lower(row) or not label_text(row)
                     or (texts(row, range(first_val, len(row))) and indented_pair(out[-1], row))
                     or hanging(out[-1], row)
@@ -405,10 +506,21 @@ def build_bordered(words: list[Word], masks: LineMasks, size: tuple[int, int],
     ys = _count_long_lines(masks.horizontal, axis=1, min_frac=0.5)
     xs = _count_long_lines(masks.vertical, axis=0, min_frac=0.5)
     lines = group_lines(words) if words else []
+    partial_h = masks.horizontal if masks.thin_horizontal is None else masks.thin_horizontal
 
     # Satır ayraçları
     bands_h = max(0, len(ys) - 1)
     use_rule_rows = bands_h >= max(2, 0.5 * max(1, len(lines)))
+    if not use_rule_rows and bands_h >= 2 and sum(0.02 * w < x < 0.98 * w for x in xs) >= 2:
+        ys2 = _add_partial_rules(ys, partial_h.T, _with_edges(xs, w), hmed)
+        if _rows_fully_ruled(lines, _with_edges(ys2, h), _with_edges(xs, w)):
+            use_rule_rows, ys = True, ys2
+    if use_rule_rows and any(0.02 * w < x < 0.98 * w for x in xs):
+        # tabloyu boydan boya geçmeyen çizgiler: '2022' altında 'Kadın | Erkek', 'GÖREV SÜRESİ' altında
+        # 'BAŞLANGIÇ | BİTİŞ'. Çizginin olmadığı yerde hücreler aşağıda yeniden birleştirilir.
+        xs = _add_partial_rules(xs, masks.vertical, _with_edges(ys, h), hmed)
+        ys = _add_partial_rules(ys, partial_h.T, _with_edges(xs, w), hmed)
+        xs = _add_partial_rules(xs, masks.vertical, _with_edges(ys, h), hmed)
     if use_rule_rows:
         row_bounds = _with_edges(ys, h)
     else:
@@ -422,6 +534,12 @@ def build_bordered(words: list[Word], masks: LineMasks, size: tuple[int, int],
         col_bounds = [0.0] + column_separators(lines, w, hmed) + [float(w)]
         use_rule_cols = False
 
+    soft: set[int] = set()  # çizgisi olmayan, değer çiftlerinden bulunan ayraçlar
+    if use_rule_cols:
+        extra = _paired_value_seps(lines, col_bounds)
+        col_bounds = sorted(col_bounds + extra)
+        soft = {col_bounds.index(x) for x in extra}
+
     nr, nc = len(row_bounds) - 1, len(col_bounds) - 1
     if nr <= 0 or nc <= 0:
         return [], 0, 0
@@ -433,6 +551,11 @@ def build_bordered(words: list[Word], masks: LineMasks, size: tuple[int, int],
             ya, yb = int(row_bounds[r]), int(row_bounds[r + 1])
             for c in range(1, nc):
                 x = int(col_bounds[c])
+                if c in soft:
+                    here = [wd for wd in words if ya <= wd.cy < yb and col_bounds[c - 1] <= wd.cx < col_bounds[c + 1]]
+                    if any(wd.x0 < x - 2 and wd.x1 > x + 2 for wd in here) or len({wd.cx < x for wd in here}) < 2:
+                        dsu.union(r * nc + c - 1, r * nc + c)  # iki alt sütunu kapsayan başlık ya da boş hücre
+                    continue
                 band = masks.vertical[ya + 3:max(ya + 4, yb - 3), max(0, x - 3):x + 4]
                 if band.size and (band.max(axis=1) > 0).mean() < 0.5:
                     dsu.union(r * nc + c - 1, r * nc + c)
@@ -495,7 +618,67 @@ def build_bordered(words: list[Word], masks: LineMasks, size: tuple[int, int],
                 c.text, c.conf, c.min_conf = txt, conf, conf
 
     result = sorted(cells.values(), key=lambda c: (c.row, c.col))
-    return _cells_postprocess(result, nr, nc, merge_header, merge_wrapped, keep_spans=use_rule_rows and use_rule_cols)
+    if use_rule_rows and use_rule_cols:
+        cells_, nr, nc = _cells_postprocess(result, nr, nc, merge_header, merge_wrapped, keep_spans=True)
+        return collapse_spans(cells_, nr, nc) if merge_header else (cells_, nr, nc)
+    if not use_rule_rows and merge_header:  # satırlar metin satırlarıyla bire bir: başlık çizgisiz tablodaki gibi çözülür
+        k = header_end(lines, hmed)
+        cols = analyse_columns(lines[k:], [float(x) for x in col_bounds[1:-1]]) if k else None
+        if cols is not None:
+            grid: Grid = [[Cell(r, c, "") for c in range(nc)] for r in range(nr)]
+            for c in result:
+                grid[c.row][c.col] = c
+            out = _attach_header(lines[:k], grid[k:], cols, hmed, merge_header, merge_wrapped, masks)
+            if out is not None:
+                return _flatten(out)
+    return _cells_postprocess(result, nr, nc, merge_header, merge_wrapped, keep_spans=False)
+
+
+def _rows_fully_ruled(lines: list[Line], rows: list[float], cols: list[float]) -> bool:
+    """Her veri satırı yatay çizgiyle ayrılmış mı? Hücreler çok satırlı metin içerebilir; ama iki çizgi arasında aynı
+    sütunda birden çok değer varsa çizgiler yalnız başlık/toplam ayracıdır, satırlar metinden bulunmalıdır."""
+    bad = used = 0
+    for ya, yb in zip(rows, rows[1:]):
+        inside = [ln for ln in lines if ya <= ln.cy < yb]
+        if not inside:
+            continue
+        used += 1
+        for xa, xb in zip(cols[1:], cols[2:]):
+            if sum(any(xa <= w.cx < xb and is_value(w.text) for w in ln.words) for ln in inside) >= 2:
+                bad += 1
+                break
+    return used >= 3 and bad <= 0.1 * used
+
+
+def _add_partial_rules(pos: list[int], mask: np.ndarray, bands: list[float], hmed: float) -> list[int]:
+    """Tablo boyunca sürmeyen ama en az iki satır bandını tümüyle geçen dikey çizgileri ayraçlara ekler (yatay
+    çizgiler için maske devrik verilir, bantlar sütunlardır)."""
+    hits: dict[int, int] = {}
+    for a, b in zip(bands, bands[1:]):
+        band = mask[int(a) + 3:max(int(a) + 4, int(b) - 3)]
+        if b - a < hmed or not band.size:
+            continue
+        on = np.where((band > 0).mean(axis=0) >= 0.8)[0]
+        for g in np.split(on, np.where(np.diff(on) > 3)[0] + 1) if len(on) else []:
+            x = int(g.mean())
+            key = next((k for k in hits if abs(k - x) <= 6), x)
+            hits[key] = hits.get(key, 0) + 1
+    return sorted(pos + [x for x, n in hits.items() if n >= 2 and all(abs(x - o) > 0.8 * hmed for o in pos)])
+
+
+def _paired_value_seps(lines: list[Line], bounds: list[float]) -> list[float]:
+    """Tek çizgili sütunda yan yana iki değer sütunu ('Kadın Erkek' / '6.767 13.209') varsa aradaki ayraç."""
+    out = []
+    for a, b in zip(bounds[1:], bounds[2:]):  # ilk sütun etikettir
+        rows = [[w for w in ln.words if a <= w.cx < b] for ln in lines]
+        vals = [r for r in rows if r and all(is_value(w.text) for w in r)]
+        pairs = [r for r in vals if len(r) == 2 and r[1].x0 - r[0].x1 >= 0.5 * r[0].h]
+        if len(pairs) < 2 or len(pairs) < 0.6 * len(vals):
+            continue
+        x0, x1 = max(r[0].x1 for r in pairs), min(r[1].x0 for r in pairs)
+        if x1 > x0:
+            out.append((x0 + x1) / 2)
+    return out
 
 
 def _cells_postprocess(cells, nr, nc, merge_header, merge_wrapped, keep_spans):

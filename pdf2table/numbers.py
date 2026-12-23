@@ -40,11 +40,44 @@ def clean_numeric_text(text: str) -> str:
     return t
 
 
-def parse_number(text: str) -> float | int | None:
-    """Metni sayıya çevirir; sayı değilse None döner."""
+_EN_GROUPED = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?"
+_EN_SURE_RE = re.compile(r"\d{1,3}(?:,\d{3}){2,}(?:\.\d+)?|\d{1,3}(?:,\d{3})+\.\d+")  # '1,234,567', '1,234.50'
+_EN_RE = re.compile(_EN_GROUPED + r"|\d+(?:\.\d+)?")
+
+
+def _core(text: str) -> str:
+    return clean_numeric_text(text).strip("()%").lstrip("-").strip("%")
+
+
+def number_style(texts) -> str:
+    """Bir tablodaki sayıların yazımı: 'tr' (1.234.567,89) ya da 'en' (1,234,567.89).
+
+    Tek başına '1,234' iki biçimde de geçerlidir; 'en' için kesin bir örnek ('1,234,567') ya da virgüllü sayıların
+    hepsinin üç haneli gruplardan oluşması ve en az üç kez geçmesi aranır.
+    """
+    cores = [c for c in map(_core, texts) if c and c[0].isdigit()]
+    en_sure = sum(bool(_EN_SURE_RE.fullmatch(c)) for c in cores)
+    tr_sure = sum(bool(re.fullmatch(r"\d{1,3}(?:\.\d{3}){2,}(?:,\d+)?|\d{1,3}(?:\.\d{3})+,\d+|\d+,(?:\d{1,2}|\d{4,})", c))
+                  for c in cores)
+    if en_sure or tr_sure:
+        return "en" if en_sure > tr_sure else "tr"
+    commas = [c for c in cores if "," in c]
+    dots = [c for c in cores if "." in c]
+    grouped = [c for c in commas if re.fullmatch(r"[1-9]\d{0,2},\d{3}", c)]
+    return "en" if len(grouped) >= 3 and len(grouped) == len(commas) >= 0.5 * len(cores) and len(dots) <= 0.2 * len(commas) else "tr"
+
+
+def parse_number(text: str, style: str = "tr") -> float | int | None:
+    """Metni sayıya çevirir; sayı değilse None döner. style: tablonun yazım biçimi (bkz. number_style)."""
     t = clean_numeric_text(text)
     if not t or is_dash(t):
         return None
+    core = _core(text)
+    if _EN_SURE_RE.fullmatch(core) or (style == "en" and _EN_RE.fullmatch(core)):
+        neg = t.startswith(("(", "-"))
+        plain = core.replace(",", "")
+        val_en: float | int = float(plain) if "." in plain else int(plain)
+        return -val_en if neg else val_en
     if not _NUM_RE.match(t):
         return None
     neg = t.startswith("(") or t.startswith("-")
@@ -89,6 +122,48 @@ def needs_refine(text: str) -> bool:
     if looks_numeric(t):
         return True
     return 0 < len(t) <= 3 and any(ch.isdigit() for ch in t)
+
+
+def _swap_separators(text: str) -> str:
+    return text.translate(str.maketrans(".,", ",."))
+
+
+def harmonize_separators(texts: list[str]) -> dict[int, str]:
+    """Tablonun genel yazımından sapan tek tük ayracı düzeltir: sıra -> yeni metin.
+
+    Değerlerin tümü virgüllüyken birinin noktalı olması ('%0,85  %0,60  %0.44') ya da tersi. Yalnız çoğunluk
+    açıksa (en az 3 örnek ve azınlığın 3 katı) ve aykırı yazım çoğunluğun biçiminde anlamlıysa değiştirilir:
+    virgülün ondalık olduğu tabloda '1.234' binlik ayraçlı bir tutardır, dokunulmaz.
+    """
+    def kind(t: str) -> tuple[str, str] | None:
+        c = _core(t)
+        m = re.fullmatch(r"(\d+)([.,])(\d+)", c)
+        if m:
+            grouped = len(m.group(3)) == 3 and len(m.group(1)) <= 3 and m.group(1) != "0"
+            return m.group(2), "grup" if grouped else "ondalık"
+        for sep in ".,":
+            if re.fullmatch(rf"\d{{1,3}}(?:\{sep}\d{{3}}){{2,}}", c):
+                return sep, "grup"
+        return None
+
+    kinds = {i: k for i, t in enumerate(texts) if (k := kind(t)) is not None}
+    # iki ayracı birlikte kullanan sayı ('1.234,56') tablonun biçimini kesin gösterir
+    mixed = [c for c in map(_core, texts) if "." in c and "," in c and re.fullmatch(r"[\d.,]+", c)]
+    fixed: dict[int, str] = {}
+    for form in ("ondalık", "grup"):
+        idx = {sep: [i for i, k in kinds.items() if k == (sep, form)] for sep in ".,"}
+        major = "," if len(idx[","]) >= len(idx["."]) else "."
+        minor = "." if major == "," else ","
+        other = "grup" if form == "ondalık" else "ondalık"
+        if not idx[minor] or len(idx[major]) < max(3, 3 * len(idx[minor])):
+            continue
+        if any(k == (minor, other) for k in kinds.values()) and form == "grup":
+            continue  # azınlık ayracı tabloda ondalık olarak da kullanılıyor: '1.234' ile '0,123' karışmasın
+        if any((c.rfind(",") > c.rfind(".")) == (major == ("," if form == "grup" else ".")) for c in mixed):
+            continue
+        for i in idx[minor]:
+            fixed[i] = _swap_separators(texts[i])
+    return fixed
 
 
 def regroup_thousands(text: str) -> str | None:

@@ -14,6 +14,7 @@ class Word:
     y1: float
     conf: float = 100.0
     bold: bool | None = None  # metin katmanında fonttan bilinir; OCR'da bilinmez (None)
+    parts: "list[Word] | None" = None  # öbeklenmiş kelimeler ('Maddi Duran') için tek tek kelimeler
 
     @property
     def cx(self) -> float:
@@ -28,7 +29,8 @@ class Word:
         return self.y1 - self.y0
 
     def shifted(self, dx: float, dy: float) -> "Word":
-        return Word(self.text, self.x0 + dx, self.y0 + dy, self.x1 + dx, self.y1 + dy, self.conf, self.bold)
+        return Word(self.text, self.x0 + dx, self.y0 + dy, self.x1 + dx, self.y1 + dy, self.conf, self.bold,
+                    [p.shifted(dx, dy) for p in self.parts] if self.parts else None)
 
 
 @dataclass
@@ -81,6 +83,8 @@ class Cell:
     score: float | None = None  # bileşik güven skoru (0-100)
     flags: list[str] = field(default_factory=list)  # skoru düşüren / yükselten nedenler
     bold: bool | None = None  # tüm kelimeler kalın mı (metin katmanı); karışık ya da bilinmiyorsa None
+    header: bool = False  # sütun başlığı hücresi
+    repeated: bool = False  # sayfada bir kez basılmış başlığın kopyası (alttaki blok/tablo için)
 
     @staticmethod
     def from_words(row: int, col: int, words: list["Word"], text: str | None = None) -> "Cell":
@@ -108,6 +112,7 @@ class Table:
     image_path: str | None = None
     mean_conf: float | None = None
     score: float | None = None  # tablonun ortalama bileşik güven skoru
+    number_style: str = "tr"  # sayı yazımı: 'tr' 1.234,5 / 'en' 1,234.5
     checks: list[dict] = field(default_factory=list)  # toplam (aritmetik) kontrolleri
 
     @property

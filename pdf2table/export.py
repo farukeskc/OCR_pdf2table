@@ -62,7 +62,7 @@ def write_outputs(pdf_path: str, out: Path, results, opts) -> None:
         "tables": [{
             "name": t.name, "page": t.page, "index": t.index, "kind": t.kind,
             "bbox_px": list(t.bbox), "bbox_pt": list(t.bbox_pt), "dpi": opts.dpi,
-            "n_rows": t.n_rows, "n_cols": t.n_cols, "mean_conf": t.mean_conf, "score": t.score,
+            "n_rows": t.n_rows, "n_cols": t.n_cols, "number_style": t.number_style, "mean_conf": t.mean_conf, "score": t.score,
             "image": t.image_path, "checks": t.checks,
             "rows": t.grid(),
             "cells": [asdict(c) for c in t.cells],
@@ -100,7 +100,7 @@ def report_rows(tables, threshold: float):
     for t in tables:
         for c in t.cells:
             corrected = was_corrected(c)
-            if c.score is None or (c.score >= threshold and not corrected):
+            if c.repeated or c.score is None or (c.score >= threshold and not corrected):
                 continue
             rows.append({
                 "tablo": t.name, "sayfa": t.page, "satır": c.row + 1, "sütun": c.col + 1,
@@ -163,7 +163,7 @@ def _write_xlsx(path: Path, out: Path, tables, opts, report, crop_dir) -> None:
         sh = wb.create_sheet(t.name)
         for c in t.cells:
             val = c.text
-            num = parse_number(val) if c.row > 0 or t.kind == "bordered" else None
+            num = parse_number(val, t.number_style) if not c.header and (c.row > 0 or t.kind == "bordered") else None
             cell = sh.cell(c.row + 1, c.col + 1, num if num is not None and c.col > 0 else val)
             if isinstance(cell.value, (int, float)):
                 if isinstance(num, int):
@@ -174,7 +174,7 @@ def _write_xlsx(path: Path, out: Path, tables, opts, report, crop_dir) -> None:
                 if val.strip().endswith("%"):
                     cell.value = num / 100
                     cell.number_format = "0." + "0" * max(1, dec) + "%"
-            if c.row == 0:
+            if c.row == 0 or c.header:
                 cell.font = Font(bold=True)
                 cell.alignment = Alignment(wrap_text=True, vertical="top")
             if c.score is not None and c.score < HIGH:

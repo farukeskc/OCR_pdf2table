@@ -14,7 +14,8 @@ import numpy as np
 from . import imaging
 from .confidence import score_table, second_reading
 from .detect import detect_tables
-from .layout import clean_words
+from .header import inherit_header
+from .layout import clean_words, median_height
 from .models import Table, Word
 from .numbers import looks_numeric, needs_refine
 from .ocr import check_tesseract, ocr_line, ocr_words, set_tessdata_dir
@@ -175,7 +176,7 @@ def process_page(pdf_path: str, page_no: int, opts: ExtractOptions) -> PageResul
         p = opts.pad
         cx0, cy0, cx1, cy1 = max(0, x0 - p), max(0, y0 - p), min(W, x1 + p), min(H, y1 + p)
         crop_gray = gray[cy0:cy1, cx0:cx1]
-        crop_masks = imaging.LineMasks(masks.horizontal[cy0:cy1, cx0:cx1], masks.vertical[cy0:cy1, cx0:cx1])
+        crop_masks = masks.crop(cx0, cy0, cx1, cy1)
 
         if engine == "ocr" and opts.reocr_tables:
             clean = imaging.remove_lines(crop_gray, crop_masks)
@@ -195,21 +196,28 @@ def process_page(pdf_path: str, page_no: int, opts: ExtractOptions) -> PageResul
             cells, nr, nc = build_bordered(twords, crop_masks, crop_gray.shape, opts.merge_header,
                                            opts.merge_wrapped, cell_ocr=cell_ocr, refine_conf=opts.refine_conf)
         else:
-            cells, nr, nc = build_borderless(twords, crop_gray.shape[1], opts.merge_header, opts.merge_wrapped)
+            cells, nr, nc = build_borderless(twords, crop_gray.shape[1], opts.merge_header, opts.merge_wrapped,
+                                             masks=crop_masks)
         if nr < 2 or nc < 2:
             log.info("Sayfa %d: aday bölge tabloya dönüştürülemedi (%dx%d), atlandı", page_no, nr, nc)
             continue
         if engine == "ocr" and opts.verify:
             second_reading(imaging.remove_lines(crop_gray, crop_masks), cells, opts.lang)
+        if res.tables and opts.merge_header:
+            # aynı sütunları paylaşan ama başlıksız basılmış alttaki tablo: üsttekinin başlıklarını al
+            _shift_boxes(cells, cx0, cy0)
+            tmp = Table(page_no, 0, det.kind, (cx0, cy0, cx1, cy1), n_rows=nr, n_cols=nc, cells=cells)
+            if inherit_header(tmp, res.tables[-1], median_height(twords)):
+                cells, nr = tmp.cells, tmp.n_rows
+            _shift_boxes(cells, -cx0, -cy0)
         cf = [c.conf for c in cells if c.conf is not None]
         t = Table(page=page_no, index=len(res.tables) + 1, kind=det.kind, bbox=(cx0, cy0, cx1, cy1),
                   bbox_pt=tuple(round(v / scale, 2) for v in (cx0, cy0, cx1, cy1)),
                   n_rows=nr, n_cols=nc, cells=cells, mean_conf=round(float(np.mean(cf)), 1) if cf else None)
         score_table(t, spellcheck=opts.spellcheck and engine == "ocr", rounding=1.0 if engine == "text" else 0.0)
-        for c in cells:  # hücre kutularını sayfa koordinatına taşı
-            if c.bbox is not None:
-                c.bbox = (c.bbox[0] + cx0, c.bbox[1] + cy0, c.bbox[2] + cx0, c.bbox[3] + cy0)
-            if c.score is not None and c.score < opts.report_threshold and c.bbox is not None:
+        _shift_boxes(cells, cx0, cy0)  # hücre kutularını sayfa koordinatına taşı
+        for c in cells:
+            if c.score is not None and not c.repeated and c.score < opts.report_threshold and c.bbox is not None:
                 p2 = 8
                 x0_, y0_, x1_, y1_ = c.bbox
                 res.cell_crops[f"{t.name}_r{c.row + 1}_c{c.col + 1}"] = \
@@ -226,6 +234,12 @@ def process_page(pdf_path: str, page_no: int, opts: ExtractOptions) -> PageResul
                         cv2.FONT_HERSHEY_SIMPLEX, 1.2, color, 3)
         res.debug = dbg
     return res
+
+
+def _shift_boxes(cells, dx: int, dy: int) -> None:
+    for c in cells:
+        if c.bbox is not None:
+            c.bbox = (c.bbox[0] + dx, c.bbox[1] + dy, c.bbox[2] + dx, c.bbox[3] + dy)
 
 
 def _worker(args):

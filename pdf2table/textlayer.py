@@ -39,8 +39,13 @@ def text_layer_words(pdf_path: str, page_no: int, scale: float) -> list[Word] | 
     # sayfada boşluk karakterleri varsa (çoğu PDF üreticisi): öbek içindeki kelimeler arasında gerçek bir boşluk
     # karakteri bulunur; sütunlar ise yalnız konumlandırmayla ayrılır ('Transfer' | 'varlık değer artışı')
     use_spaces = len(spaces) >= 0.3 * len(raw)
-    return [Word(w["text"], w["x0"] * scale, w["top"] * scale, w["x1"] * scale, w["bottom"] * scale, 100.0,
-                 w.get("bold")) for w in join_phrases(raw, spaces if use_spaces else None)]
+
+    def word(w: dict) -> Word:
+        parts = [word(p) for p in w["parts"]] if len(w.get("parts", ())) > 1 else None
+        return Word(w["text"], w["x0"] * scale, w["top"] * scale, w["x1"] * scale, w["bottom"] * scale, 100.0,
+                    w.get("bold"), parts)
+
+    return [word(w) for w in join_phrases(raw, spaces if use_spaces else None)]
 
 
 _BOLD = re.compile(r"bold|black|heavy|semibold|demi", re.IGNORECASE)
@@ -128,6 +133,7 @@ def join_phrases(raw: list[dict], spaces: list[dict] | None = None) -> list[dict
     for row in rows:
         row.sort(key=lambda w: w["x0"])
         cur = dict(row[0])
+        cur["parts"] = [dict(row[0])]
         cur_last = row[0]
         for w in row[1:]:
             h = max(cur["bottom"] - cur["top"], w["bottom"] - w["top"], 1e-6)
@@ -138,6 +144,9 @@ def join_phrases(raw: list[dict], spaces: list[dict] | None = None) -> list[dict
                 cur["text"] += w["text"]
                 cur["x1"] = max(cur["x1"], w["x1"])
                 cur["top"], cur["bottom"] = min(cur["top"], w["top"]), max(cur["bottom"], w["bottom"])
+                part = cur["parts"][-1]
+                part["text"] += w["text"]
+                part["x1"] = max(part["x1"], w["x1"])
                 cur_last = w
                 continue
             last = cur["text"].split()[-1]
@@ -158,11 +167,13 @@ def join_phrases(raw: list[dict], spaces: list[dict] | None = None) -> list[dict
                 cur["text"] += " " + w["text"]
                 cur["x1"] = max(cur["x1"], w["x1"])
                 cur["top"], cur["bottom"] = min(cur["top"], w["top"]), max(cur["bottom"], w["bottom"])
+                cur["parts"].append(dict(w))
                 if cur.get("bold") != w.get("bold"):
                     cur["bold"] = None
             else:
                 out.append(cur)
                 cur = dict(w)
+                cur["parts"] = [dict(w)]
             cur_last = w
         out.append(cur)
     return out

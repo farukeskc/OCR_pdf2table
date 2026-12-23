@@ -75,6 +75,11 @@ def rotate(img: np.ndarray, angle: float) -> np.ndarray:
 class LineMasks:
     horizontal: np.ndarray
     vertical: np.ndarray
+    thin_horizontal: np.ndarray | None = None  # yalnız iki yanından da koyu yatay çizgiler (bkz. ruling_lines)
+
+    def crop(self, x0: int, y0: int, x1: int, y1: int) -> "LineMasks":
+        return LineMasks(*(None if m is None else m[y0:y1, x0:x1]
+                           for m in (self.horizontal, self.vertical, self.thin_horizontal)))
 
 
 def ruling_lines(gray: np.ndarray, min_len_ratio: float = 0.03) -> LineMasks:
@@ -85,10 +90,15 @@ def ruling_lines(gray: np.ndarray, min_len_ratio: float = 0.03) -> LineMasks:
     vk = max(15, int(h * min_len_ratio * 0.6))
     horiz = cv2.morphologyEx(bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (hk, 1)))
     vert = cv2.morphologyEx(bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, vk)))
+    # Koyu zemindeki açık renkli yazının altında/üstünde kalan zemin şeridi de eşiği geçer ve çizgi sanılabilir;
+    # gerçek çizgi iki yanındaki zeminden koyudur.
+    hat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 15)))
+    thin = np.where(hat >= 10, bw, 0).astype(np.uint8)
+    thin = cv2.morphologyEx(thin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (hk, 1)))
     # Küçük kopuklukları kapat
-    horiz = cv2.dilate(horiz, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 3)))
+    horiz, thin = (cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 3))) for m in (horiz, thin))
     vert = cv2.dilate(vert, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 9)))
-    return LineMasks(horiz, vert)
+    return LineMasks(horiz, vert, thin)
 
 
 def remove_lines(gray: np.ndarray, masks: LineMasks) -> np.ndarray:

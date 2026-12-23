@@ -263,14 +263,27 @@ Komut toplam kontrollerinin başarısını, toplamla doğrulanan sayısal hücre
 Bir toplam kontrolü tutmuyorsa sebep her zaman çıkarma hatası değildir. Örnek Vestel raporunda 2024 TRİK tablosunun
 USD/EUR/GBP toplamları kalemlerin toplamına eşit değildir; bu, kaynak belgedeki bir tutarsızlıktır.
 
+## Sütun başlıkları ve sayı biçimi
+
+* **Üst başlık + alt başlık:** Üst başlık, altındaki her alt başlığa tek tek yazılır:
+  `CARİ DÖNEM (31/03/2026)` → `CARİ DÖNEM (31/03/2026) TP`, `CARİ DÖNEM (31/03/2026) YP`, `CARİ DÖNEM (31/03/2026) Toplam`.
+* **Bölünmüş başlık:** Birkaç satıra yayılan sütun başlığı tek hücrede birleştirilir.
+* **Notlar / Dipnot:** Değer sütununa yakın dursa da ayrı sütun olarak çıkar.
+* **Alt alta tablolar:** Başlığı yalnız üsttekinde olan, aynı sütun düzenindeki tabloların alttakine de başlık yazılır.
+  Tekrarlanan başlık hücreleri JSON'da `repeated` ile işaretlenir ve güven raporuna girmez.
+* **Virgül / nokta:** Tablodaki sayıların belirgin çoğunluğundan farklı ayraç kullanan tek tük sayı çoğunluğa uydurulur.
+  Değişiklik sessiz yapılmaz: hücre "otomatik düzeltildi" olarak, eski ve yeni hâliyle güven raporunda görünür.
+
 ## Bilinen sınırlar / ipuçları
 
 * OCR hatası hiçbir zaman sıfır değildir: **Güven Raporu** sayfasını ve renkli hücreleri kontrol edin. Dijital
   PDF'lerde `--engine auto` en güvenilir sonucu verir.
 * Çok küçük puntolu taramalarda `--dpi 400` deneyin.
 * Sayfalara bölünmüş (devam eden) tablolar ayrı tablolar olarak çıkar.
-* Birden çok sütunu kapsayan üst başlıklar ('Sınırlı Denetimden Geçmiş / CARİ DÖNEM' → TP, YP, Toplam) yalnız
-  ortalandıkları sütuna yazılır, birleşik hücre olarak çıkmaz. Değerlerin yerini etkilemez.
+* Başlıksız alt tabloya başlık yalnız **aynı sayfadaki** üst tablodan alınır; sonraki sayfaya devam eden tabloya alınmaz.
+* Bir tabloda virgüllü ve noktalı yazımın hangisinin çoğunlukta olduğu belli değilse ayraçlar değiştirilmez.
+* Özkaynak değişim tablosundaki "Kar veya Zararda Yeniden Sınıflandırılmayacak / Sınıflandırılacak" grup başlıklarının
+  hangi sütunları kapsadığı, sayfa çiziminden değil bankaların standart (BDDK) tablo düzeninden belirlenir.
 * Yatay (landscape) döndürülmüş sayfalar için otomatik 90° döndürme henüz yok.
 * Hücrelerinde çok satırlı metin bulunan, çizgisiz metin ağırlıklı tablolarda (hedef/KPI tabloları) satırlar
   bölünebilir. Sayısal tablolar bundan etkilenmez.

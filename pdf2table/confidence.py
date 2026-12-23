@@ -20,9 +20,12 @@ import re
 import cv2
 import numpy as np
 
+from .header import is_value
 from .models import Cell, Table
 from .layout import group_lines
-from .numbers import clean_cell_text, clean_numeric_text, is_dash, looks_numeric, parse_number, regroup_thousands
+from .numbers import (clean_cell_text, clean_numeric_text, harmonize_separators, is_dash, looks_numeric, number_style)
+from .numbers import parse_number as _parse_number
+from .numbers import regroup_thousands as _regroup_tr
 from .ocr import ocr_words
 from .spelling import check_label, fold
 
@@ -33,7 +36,23 @@ _TOTAL_RE = re.compile(r"\b(toplam|toplamı|total)\b", re.IGNORECASE)
 
 
 _CORRECTION_PREFIXES = ("toplam kontrolüyle düzeltildi", "binlik ayraç düzeltildi", "Türkçe karakter düzeltildi",
-                        "sütun biçimine uymuyor; ikinci okuma kullanıldı")
+                        "ayraç tablonun biçimine uyduruldu", "sütun biçimine uymuyor; ikinci okuma kullanıldı")
+
+
+_STYLE = {"name": "tr"}  # skorlanan tablonun sayı yazımı: 'tr' 1.234,5 / 'en' 1,234.5
+_BROKEN_GROUP_RE = re.compile(r"[1-9]\d*[.,]\d{4,}|[1-9]\d{3,}[.,]\d{3}")
+_SWAP = str.maketrans(".,", ",.")
+
+
+def parse_number(text: str):
+    return _parse_number(text, _STYLE["name"])
+
+
+def regroup_thousands(text: str) -> str | None:
+    if _STYLE["name"] == "tr":
+        return _regroup_tr(text)
+    g = _regroup_tr(text.translate(_SWAP))
+    return g.translate(_SWAP) if g else None
 
 
 def was_corrected(c: Cell) -> bool:
@@ -53,7 +72,7 @@ def second_reading(img: np.ndarray, cells: list[Cell], lang: str, scale: float =
 
     Tablo bağlamından bağımsız, farklı ölçekte ikinci bir okuma sağlar; sonuç cell.alt_text'e yazılır.
     """
-    todo = [c for c in cells if c.text.strip() and c.bbox is not None]
+    todo = [c for c in cells if c.text.strip() and c.bbox is not None and not c.repeated]
     if not todo:
         return
     H, W = img.shape[:2]
@@ -123,6 +142,8 @@ def _same(a: str, b: str, numeric: bool) -> bool:
 def _shape(text: str) -> tuple | None:
     """Sayının biçim imzası: (yüzde mi, ondalık türü). Sayı değilse None."""
     t = clean_numeric_text(text).strip()
+    if _STYLE["name"] == "en":
+        t = t.translate(_SWAP)
     if not t or is_dash(t) or not any(ch.isdigit() for ch in t):
         return None
     pct = t.endswith("%")
@@ -157,7 +178,8 @@ def column_format_check(table: Table) -> None:
         major = max(set(keys), key=keys.count)
         if keys.count(major) / len(keys) < 0.6:
             continue
-        grouped_col = sum(1 for c, _ in shaped if "." in c.text) >= len(shaped) / 2
+        group_sep = "." if _STYLE["name"] == "tr" else ","
+        grouped_col = sum(1 for c, _ in shaped if group_sep in c.text) >= len(shaped) / 2
         for c, s in shaped:
             if s[1] == "int" and grouped_col and not major[0]:
                 fixed = regroup_thousands(c.text)  # '3874118' -> '3.874.118' (sütundaki yazım biçimi)
@@ -197,7 +219,10 @@ def _shape_desc(s: tuple) -> str:
 # ----------------------------------------------------------------------------- 4) aritmetik
 def _data_rows(table: Table) -> list[int]:
     rows = []
+    heads = {c.row for c in table.cells if c.header}
     for r in range(table.n_rows):
+        if r in heads:  # yıl başlıkları ('2025') ve alttaki blok için tekrarlanan başlık veri değildir
+            continue
         vals = [table.cell_at(r, c) for c in range(1, table.n_cols)]
         if any(c is not None and parse_number(c.text) is not None and c.row == r for c in vals):
             rows.append(r)
@@ -603,16 +628,17 @@ def _grouped_cols(table: Table) -> set[int]:
     """Değerlerin çoğunun binlik ayraçla ('1.234.567') yazıldığı sütunlar."""
     out = set()
     for j in range(1, table.n_cols):
-        vals = [c.text for c in table.cells if c.col == j and c.row > 0 and parse_number(c.text) is not None]
+        vals = [c.text for c in table.cells if c.col == j and c.row > 0 and not c.header and parse_number(c.text) is not None]
         big = [v for v in vals if len(re.sub(r"\D", "", v)) >= 4]
-        if len(big) >= 2 and sum(1 for v in big if re.search(r"\d\.\d{3}", v)) >= 0.6 * len(big):
+        sep = r"\." if _STYLE["name"] == "tr" else ","
+        if len(big) >= 2 and sum(1 for v in big if re.search(rf"\d{sep}\d{{3}}", v)) >= 0.6 * len(big):
             out.add(j)
     return out
 
 
 def _normalize_number(text: str, grouped: bool) -> str:
     t = clean_numeric_text(text)
-    if grouped and "," not in t:
+    if grouped and ("," if _STYLE["name"] == "tr" else ".") not in t:
         g = regroup_thousands(t)
         if g:
             return g
@@ -621,7 +647,7 @@ def _normalize_number(text: str, grouped: bool) -> str:
 
 def normalize_numeric_cells(table: Table) -> None:
     for c in table.cells:
-        if c.row == 0 or c.col == 0 or not c.text:
+        if c.row == 0 or c.header or c.col == 0 or not c.text:
             continue
         t = clean_numeric_text(c.text)
         if not any(ch.isdigit() for ch in t):
@@ -631,9 +657,35 @@ def normalize_numeric_cells(table: Table) -> None:
     # İkinci okumayı da aynı biçime getir ki karşılaştırma/toplam denemesi adil olsun
     grouped = _grouped_cols(table)
     for c in table.cells:
-        if c.row > 0 and c.col > 0 and c.alt_text and any(ch.isdigit() for ch in c.alt_text) \
+        if c.row > 0 and not c.header and c.col > 0 and c.alt_text and any(ch.isdigit() for ch in c.alt_text) \
                 and looks_numeric(clean_numeric_text(c.alt_text)):
             c.alt_text = _normalize_number(c.alt_text, c.col in grouped)
+
+
+def separator_check(table: Table) -> None:
+    """Tablodaki sayıların ayraç biçimini belirler ve ondan sapan tek tük değeri düzeltir ('%0.44' → '%0,44')."""
+    _STYLE["name"] = table.number_style = number_style(
+        [c.text for c in table.cells if c.row > 0 and c.col > 0 and not c.header and looks_numeric(c.text)])
+    cells: list[Cell] = []
+    grouped = _grouped_cols(table)
+    for j in set(range(1, table.n_cols)) - _note_cols(table):
+        body = [c for c in table.cells if c.col == j and not c.header and c.text.strip()]
+        vals = [c for c in body if is_value(c.text)]
+        codes = [tuple(int(p) for p in c.text.strip().split(".")) for c in vals
+                 if re.fullmatch(r"\d{1,2}(\.\d{1,2})*", c.text.strip())]
+        is_code = len(codes) == len(vals) >= 3 and all(a < b for a, b in zip(codes, codes[1:]))  # kalem no: 1.1, 1.2
+        if len(vals) >= 0.6 * len(body) and not is_code:
+            # tutar sütununda '18.210447' / '5412.770' ondalık değil, ayracı kaybolmuş tutardır; onu binlik düzeltmesi onarır
+            cells += [c for c in vals if not (j in grouped and _BROKEN_GROUP_RE.fullmatch(c.text.strip().strip("()-")))]
+    fixed = harmonize_separators([c.text for c in cells])
+    for i, new in fixed.items():
+        c = cells[i]
+        c.flags.append(f"ayraç tablonun biçimine uyduruldu: {c.text!r} → {new!r}")
+        if c.alt_text and re.sub(r"[.,\s]", "", c.alt_text) == re.sub(r"[.,\s]", "", new):
+            c.alt_text = new
+        c.text = new
+    if fixed:
+        _STYLE["name"] = table.number_style = number_style([c.text for c in cells])
 
 
 def spelling_check(table: Table) -> None:
@@ -664,11 +716,13 @@ def score_table(table: Table, spellcheck: bool = True, rounding: float = 0.0) ->
         _score_table(table, spellcheck)
     finally:
         _ROUNDING["units"] = 0.0
+        _STYLE["name"] = "tr"
 
 
 def _score_table(table: Table, spellcheck: bool) -> None:
     for c in table.cells:
         c.ocr_text = c.text
+    separator_check(table)
     normalize_numeric_cells(table)
     if spellcheck:
         spelling_check(table)
@@ -682,7 +736,7 @@ def _score_table(table: Table, spellcheck: bool) -> None:
         base = c.min_conf if c.min_conf is not None else (c.conf if c.conf is not None else 100.0)
         s = float(base)
         numeric = looks_numeric(c.text)
-        corrected = any(f.startswith(("toplam kontrolüyle düzeltildi", "binlik ayraç düzeltildi",
+        corrected = any(f.startswith(("toplam kontrolüyle düzeltildi", "binlik ayraç düzeltildi", "ayraç tablonun biçimine",
                                       "olası yazım hatası")) for f in c.flags)
         alt_used = any(f.startswith("sütun biçimine uymuyor; ikinci okuma") for f in c.flags)
         if alt_used:
@@ -697,7 +751,7 @@ def _score_table(table: Table, spellcheck: bool) -> None:
             elif numeric:
                 s = min(s, 45.0)
                 c.flags.append(f"ikinci okuma farklı: {c.alt_text!r}")
-            elif c.row > 0 or table.kind == "bordered":  # çok satırlı birleşik başlıklarda metin farkı beklenir
+            elif not c.header and (c.row > 0 or table.kind == "bordered"):  # çok satırlı birleşik başlıklarda metin farkı beklenir
                 s = min(s, 75.0)
                 c.flags.append(f"ikinci okuma farklı: {c.alt_text!r}")
         if any(f.startswith("sütun biçimine uymuyor (") for f in c.flags):
@@ -706,7 +760,7 @@ def _score_table(table: Table, spellcheck: bool) -> None:
             s = min(s, 88.0)
         if any(f.startswith("olası yazım hatası") for f in c.flags):
             s = min(s, 75.0)
-        if any(f.startswith("binlik ayraç düzeltildi") for f in c.flags):
+        if any(f.startswith(("binlik ayraç düzeltildi", "ayraç tablonun biçimine")) for f in c.flags):
             s = min(s, 80.0)  # otomatik düzeltme: toplam kontrolü tutarsa yükselir
         if any(f.startswith("toplam kontrolü TUTMADI") for f in c.flags):
             s = min(s, 60.0)
